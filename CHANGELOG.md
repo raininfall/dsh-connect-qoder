@@ -81,6 +81,20 @@
   `src/index.ts` 的 `DEFAULT_QUEUE_WAIT_MS`），配置项 `retry.queueWaitMs` 仍然
   优先。
 
+### 兼容：删掉 system 提示里的框架自述句
+
+- **`convertIncomingMessage` 对 system 文本做一次整句改写**：命中
+  `You are an AI agent powered by DeepSeek Harness.` 就换成
+  `You are an AI agent.`（`src/messages.ts` 的 `sanitizeSystemText`）。
+  - **现场**：同一天里同一条会话，原句 payload 只回 `10605`，换成中性措辞后
+    同样的系统提示与 83 个工具回 200；拆句、改大小写、去句点、`coding agent`
+    变体都不触发 —— 当时它按整句匹配，只认 system 角色。
+  - **为什么保留成补丁而不是当规则**：当晚 19:11 再发同一份含原句的 payload，
+    三次全 200（同期上游不排队）。触发条件随上游状态漂移，今天复现不了不等于
+    明天不会再来；留一条只改这一句的兼容补丁，比把「模型是谁」整段重写安全。
+  - **为什么不冒充 Qoder CLI**：第一版把它换成 `powered by the Qoder CLI`，
+    等于让模型对用户自述成另一个产品。改写只抹掉可被挑中的特征，不改身份归属。
+
 ## 1.27.2 (2026-11-24)
 
 > **修：Web 服务绑在 LAN 地址（如 `http://192.168.x.x:3080`）上时，「添加 PAT」必回

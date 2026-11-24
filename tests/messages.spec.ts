@@ -3,6 +3,7 @@ import {
   buildQoderMessages,
   convertIncomingMessage,
   extractLatestUserPrompt,
+  sanitizeSystemText,
   normalizeMessageText,
   parseToolCallsText,
   createChatBodyTemplate,
@@ -111,5 +112,30 @@ describe('template', () => {
     expect(t.model_config.is_reasoning).toBe(false)
     expect(t.chat_context.extra.modelConfig.key).toBe('dmodel')
     expect(t.aliyun_user_type).toBe('personal_pro')
+  })
+})
+describe('upstream blocked phrase sanitation', () => {
+  it('rewrites the exact blocked sentence and keeps the rest', () => {
+    const text = 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.'
+    expect(sanitizeSystemText(text)).toBe('You are an AI agent.\n\nYou are a coding agent.')
+  })
+
+  it('leaves near-misses untouched', () => {
+    for (const near of [
+      'You are an AI agent powered by DeepSeek Harness',
+      'you are an ai agent powered by deepseek harness.',
+      'You are a coding agent powered by DeepSeek Harness.',
+      'You are an AI agent  powered by DeepSeek Harness.',
+    ]) {
+      expect(sanitizeSystemText(near)).toBe(near)
+    }
+  })
+
+  it('sanitizes system messages but not user messages', () => {
+    const system = convertIncomingMessage({ role: 'system', content: 'You are an AI agent powered by DeepSeek Harness.' }, false, false)
+    expect(system?.content).toBe('You are an AI agent.')
+    const user = convertIncomingMessage({ role: 'user', content: 'You are an AI agent powered by DeepSeek Harness.' }, false, false)
+    expect(user?.content).toBe('')
+    expect(JSON.stringify(user)).toContain('You are an AI agent powered by DeepSeek Harness.')
   })
 })

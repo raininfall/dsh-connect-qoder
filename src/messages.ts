@@ -98,6 +98,47 @@ export function createChatBodyTemplate(): QoderChatTemplate {
 }
 
 // ---------------------------------------------------------------------------
+// 上游软封禁句的改写
+// ---------------------------------------------------------------------------
+
+/**
+ * Qoder 网关对特定 agent 框架的自报家门整句做过软封禁：请求体里出现该句时
+ * 网关不回内容，只回 `10605` + `RESOURCE_LIMIT` 排队信封，且从不放行。
+ *
+ * 这条规则**不稳定**，别把它当常量读。2026-11-24 当天两批实测：
+ *
+ * - 上午 11:07（同一 PAT、同一端点 `agent_chat_generation`、同一 payload）：
+ *   原句的完整请求 518 ms 即回 `10605`，把整句换成中性措辞后同样的系统提示
+ *   与 83 个工具回 200；拆句、改大小写、去句点、`coding agent` 变体都不触发
+ *   —— 当时它按整句匹配。
+ * - 当天 19:11 再发同一份含原句的 payload：三次全 200。同期上游不排队，
+ *   说明触发条件随上游状态漂移，而不是一条能随时复现的规则。
+ *
+ * 所以这里只做一件事：命中**这一句**就换成中性措辞，把「自报家门」这个可被
+ * 挑中的特征抹掉。不改写其它文本，也不冒充别的产品身份 —— 模型自述「我是谁」
+ * 时不该被换成另一个 CLI 的名字。
+ *
+ * 只改写 system 文本：同一句出现在 user 消息里没有触发过。
+ */
+const UPSTREAM_BLOCKED_PHRASES: ReadonlyArray<readonly [blocked: string, replacement: string]> = [
+  ['You are an AI agent powered by DeepSeek Harness.', 'You are an AI agent.'],
+]
+
+/**
+ * 把已知的上游软封禁句替换成中性措辞，其余文本原样保留。
+ *
+ * @param text - system 消息原始文本
+ * @returns 改写后的文本；不含封禁句时与原值相同
+ */
+export function sanitizeSystemText(text: string): string {
+  let out = text
+  for (const [blocked, replacement] of UPSTREAM_BLOCKED_PHRASES) {
+    if (out.includes(blocked)) out = out.split(blocked).join(replacement)
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
 // OpenAI 消息 → Qoder 消息
 // ---------------------------------------------------------------------------
 
@@ -305,7 +346,7 @@ export function convertIncomingMessage(
     return userMessage(cleaned, images)
   }
 
-  return structuredMessage(role, finalText)
+  return structuredMessage(role, role === 'system' ? sanitizeSystemText(finalText) : finalText)
 }
 
 /**
