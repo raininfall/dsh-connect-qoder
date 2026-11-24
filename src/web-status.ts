@@ -408,9 +408,31 @@ function routeFailureOf(error: unknown): { status: number, reason?: string, erro
   return { status: 502, error: safeMessage(error) }
 }
 
+/**
+ * CSRF 闸门：只放行「没有 Origin」（非浏览器同源请求，如 curl/脚本）与同源页面。
+ *
+ * 同源按 Origin 的 host 与请求自己的 Host 相等判定，而不是写死回环地址。
+ * 2026-11-24 现场：profile 把 Web 服务绑到 LAN 地址（`192.168.x.x:3080`），页面
+ * 也从那里加载，浏览器 POST 的 Origin 就是 `http://192.168.x.x:3080`。只认
+ * 127.0.0.1/localhost 时这类**正常请求**被判 403 `forbidden`，界面报
+ * 「无法添加此 PAT」——而同一请求从 `127.0.0.1` 发就进到 PAT 校验（502）。
+ *
+ * 为什么放行同源不削弱防护：Host 由浏览器按目标地址写入，页面脚本改不了，跨站
+ * 页面无法让 Origin/Host 相等；回环正则保留作兜底（Host 缺失的老测试替身、
+ * 反向代理改写 Host 的场景仍按原规则放行）。
+ */
 function loopbackOrigin(req: IncomingMessage): boolean {
   const origin = req.headers.origin
   if (origin === undefined) return true
+  const host = req.headers.host
+  if (host !== undefined) {
+    // Origin 可能是非 http(s) 源（如 `null` 或自定义 scheme），URL 解析失败直接落到兜底。
+    try {
+      if (new URL(origin).host.toLowerCase() === host.toLowerCase()) return true
+    } catch {
+      // ignore: 兜底正则再判
+    }
+  }
   return /^http:\/\/127\.0\.0\.1:\d+$/.test(origin) || /^http:\/\/localhost:\d+$/.test(origin)
 }
 

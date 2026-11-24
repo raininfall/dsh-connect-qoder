@@ -176,11 +176,14 @@ function findHandler(captured: CapturedEntry[], path: string): CapturedEntry['ha
 }
 
 /** Minimal request; an absent Origin header reads as loopback. */
-function request(method = 'POST', origin?: string, url?: string): { method: string, url: string, headers: { origin?: string }, on: (ev: string, cb: (c: Buffer | null) => void) => void } {
+function request(method = 'POST', origin?: string, url?: string, host?: string): { method: string, url: string, headers: { origin?: string, host?: string }, on: (ev: string, cb: (c: Buffer | null) => void) => void } {
+  const headers: { origin?: string, host?: string } = {}
+  if (origin !== undefined) headers.origin = origin
+  if (host !== undefined) headers.host = host
   return {
     method,
     url: url ?? '/',
-    headers: origin === undefined ? {} : { origin },
+    headers,
     on: (ev: string, cb: (c: Buffer | null) => void) => {
       // 需要读 body 的路由（accounts/transfer/__save）依赖 'end' 事件；给一个
       // 空 body 的 'end'，让 readBody 立即解包成 ''。
@@ -549,6 +552,46 @@ describe('accounts route (add|remove)', () => {
     const handler = findHandler(captured, QODER_ACCOUNTS_PATH)
     const { res, status } = response()
     await handler(request('POST', 'https://evil.example.com', `${QODER_ACCOUNTS_PATH}?region=cn&action=remove`), res)
+    expect(status()).toBe(403)
+  })
+
+  // 现场（2026-11-24）：profile 把 Web 服务绑在 LAN 地址上，页面自己也从
+  // `http://192.168.x.x:3080` 加载，浏览器 POST 带的 Origin 就是它。只认
+  // 127.0.0.1 / localhost 的守卫把正常请求判成跨站，回 403 forbidden，界面显示
+  // 「无法添加此 PAT」。同源 = Origin 的 host 与请求自己的 Host 相等 —— 跨站页面
+  // 无法让这个等式成立（Host 由浏览器按目标地址写，页面脚本改不了），所以放行
+  // 它不削弱 CSRF 防护。
+  it('accepts a request whose Origin host equals Host (LAN-bound web server)', async () => {
+    const captured = await mountRoutes()
+    const handler = findHandler(captured, QODER_ACCOUNTS_PATH)
+    const { res, status } = response()
+    await handler(
+      request('POST', 'http://192.168.1.10:3080', `${QODER_ACCOUNTS_PATH}?region=cn&action=remove`, '192.168.1.10:3080'),
+      res,
+    )
+    // 过了来源门就行：剩下的是 action=remove 缺 accountId 的 400。
+    expect(status()).toBe(400)
+  })
+
+  it('still refuses a cross-site origin when a Host is present', async () => {
+    const captured = await mountRoutes()
+    const handler = findHandler(captured, QODER_ACCOUNTS_PATH)
+    const { res, status } = response()
+    await handler(
+      request('POST', 'https://evil.example.com', `${QODER_ACCOUNTS_PATH}?region=cn&action=remove`, '192.168.1.10:3080'),
+      res,
+    )
+    expect(status()).toBe(403)
+  })
+
+  it('refuses an origin whose host matches only up to the port', async () => {
+    const captured = await mountRoutes()
+    const handler = findHandler(captured, QODER_ACCOUNTS_PATH)
+    const { res, status } = response()
+    await handler(
+      request('POST', 'http://192.168.1.10:3081', `${QODER_ACCOUNTS_PATH}?region=cn&action=remove`, '192.168.1.10:3080'),
+      res,
+    )
     expect(status()).toBe(403)
   })
 })

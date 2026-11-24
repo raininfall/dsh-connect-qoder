@@ -2,6 +2,50 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.2 (2026-11-24)
+
+> **修：Web 服务绑在 LAN 地址（如 `http://192.168.x.x:3080`）上时，「添加 PAT」必回
+> `403 forbidden`。** 来源闸门只认回环地址，把浏览器从 LAN 地址打开时带的正常
+> **同源** Origin 判成了跨站。四条写入路由（`accounts` / `pool` / `transfer` /
+> `__save`）共用同一道闸门，所以添加、批量、转移、保存一起被拒。
+
+### 修复
+
+- **`loopbackOrigin` 改为「Origin 的 host 与请求自己的 Host 相等即同源」，回环正则
+  保留作兜底。**
+  - **现场**：2026-11-24，DSH profile 把 Web 服务绑在 LAN 地址上，卡片「添加 PAT」
+    每次都显示「无法添加此 PAT：forbidden」。同一请求复现：
+    `curl -X POST -H 'Origin: http://192.168.x.x:3080' 'http://192.168.x.x:3080/plugins/dsh-connect-qoder/accounts?region=cn&action=add'`
+    得 `403 {"error":"forbidden"}`；把 Origin 换成 `http://127.0.0.1:3080` 或直接删掉，
+    同一个（无效）PAT 得到 `502 jobToken 交换失败: HTTP 401 personal token is invalid`
+    —— 凭据校验根本没跑到，是闸门先拒。
+  - **根因**：`loopbackOrigin` 只匹配 `^http://127\.0\.0\.1:\d+$` 与
+    `^http://localhost:\d+$`。浏览器跨地址/跨端口时，Origin 是**页面自己的源**，不是
+    回环地址；页面从 `http://192.168.x.x:3080` 加载，Origin 就是它。
+  - **改法**：Origin 有值时先比 `new URL(origin).host === req.headers.host`（忽略大小写），
+    相等放行；不相等再落回原来的回环正则。
+  - **为什么这样不削弱 CSRF 防护**：`Host` 由浏览器按目标地址写入，页面脚本改不了，
+    跨站页面造不出 `Origin.host === Host` 这个等式。
+  - **为什么不按 `req.socket.remoteAddress` 判回环**：那会放行同一网段里任意页面的
+    跨站 POST —— 而「同网段访问」正是这次把服务绑到 LAN 地址的场景，等于拆掉闸门。
+  - **为什么不做成配置开关**：这里没有需要用户选的语义，Origin 与 Host 相等永远是
+    浏览器的正常形态，不相等才可疑；多一个开关反而给「关掉防护」留了入口。
+
+### 测试
+
+- `tests/web-status.spec.ts`：请求替身 `request()` 补上 `host` 参数（原来只带 origin）。
+  新增三条：`Origin` 与 `Host` 同为 `192.168.1.10:3080` 时过闸门（断言落到 400
+  `accountId is required`，不再 403）；跨站 Origin 带 Host 仍 403；host 相同、仅端口
+  不同仍 403。第一条修前实测红（`expected 403 to be 400`），修后绿；后两条钉住闸门
+  没有被整体放开。
+
+### 其余
+
+- 回归：`pnpm run typecheck` 与 `pnpm run build` 全绿；`vitest run` 除
+  `tests/device-risk.spec.ts` 外 **1491 通过 / 15 跳过**。该文件在干净的 1.27.1
+  HEAD 上同样红：它把本机安装的 Qoder CN 版应用路径断言成必须
+  含 `/Qoder/`，属主机环境相关（macOS 装了 CN 版），与本次改动无关。
+
 ## 1.27.1 (2026-11-20)
 
 > **修 issue #48：上游 `code 147`（付费资源包余额不足）被误判成凭据失效，界面显示
