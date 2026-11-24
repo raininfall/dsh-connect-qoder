@@ -2457,8 +2457,8 @@ describe('queueWaitMsOf（issue #29）', () => {
   it('没有配置时给出默认上限 —— 排队等待默认开着', () => {
     // 为什么默认开着：宿主的阶梯前两次一定短于上游申报的 30 秒，不在这层等掉
     // 就等于每次都在对方说「别来」的窗口里敲门（issue #29 的 28 次实测）。
-    expect(Qoder.queueWaitMsOf({}, 'cn')).toBe(60_000)
-    expect(Qoder.queueWaitMsOf({ regions: { cn: {} } }, 'cn')).toBe(60_000)
+    expect(Qoder.queueWaitMsOf({}, 'cn')).toBe(180_000)
+    expect(Qoder.queueWaitMsOf({ regions: { cn: {} } }, 'cn')).toBe(180_000)
   })
 
   it('配 0 表示关掉（失败原样交给宿主的重试阶梯）', () => {
@@ -2472,8 +2472,8 @@ describe('queueWaitMsOf（issue #29）', () => {
   })
 
   it('非法值（负数/非数字）回落到默认，而不是变成「关掉」', () => {
-    expect(Qoder.queueWaitMsOf({ regions: { cn: { retry: { queueWaitMs: -1 } } } }, 'cn')).toBe(60_000)
-    expect(Qoder.queueWaitMsOf({ regions: { cn: { retry: { queueWaitMs: 'soon' } } } }, 'cn')).toBe(60_000)
+    expect(Qoder.queueWaitMsOf({ regions: { cn: { retry: { queueWaitMs: -1 } } } }, 'cn')).toBe(180_000)
+    expect(Qoder.queueWaitMsOf({ regions: { cn: { retry: { queueWaitMs: 'soon' } } } }, 'cn')).toBe(180_000)
   })
 })
 

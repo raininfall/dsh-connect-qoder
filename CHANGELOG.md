@@ -2,6 +2,85 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.3 (2026-11-24)
+
+> **修：免费模型排队（`10605 / RESOURCE_LIMIT`）被当成「上游整体不可用」，用户只看到
+> 一个 `502 upstream_error`。** 官方 qoder CLI 在同一个码上并不失败：它轮询队列状态
+> 端点，等模型真正放行后再重发。插件照抄这条路径。
+
+### 修复
+
+- **排队失败改为轮询 `GET {gateway}/algo/api/v2/service/ask/queue/status`，放行后再
+  重发同一条请求**（`upstream.ts` 的 `getQueueStatus`、`shim.ts` 的 `waitForModelSlot`）。
+  - **现场**：真机会话里 `qfmodel` 一轮请求 16 秒内被宿主的重试阶梯打了 6 次，每次都是
+    `502 {"code":"upstream_error","type":"qoder_error"}`，报文内层为
+    `{"code":"10605","message":"{\"isQueued\":true,\"modelKey\":\"qfmodel\",
+    \"queueCount\":0,\"queueType\":\"p1\",\"retryAfterSeconds\":30,
+    \"serviceAvailable\":false,\"subCode\":\"RESOURCE_LIMIT\",\"waitTime\":30}"}`。
+    与此同时同一台机器上的 `qodercn` 能正常对话。
+  - **根因**：① 1.17.1 起把 `isQueued: true` + `serviceAvailable: false` 读成「上游整体
+    拒服务」，直接跳过等待（#29/#30）；② 即使进入等待，也只按 `retryAfterSeconds`
+    睡一次就重发 —— 那个 30 秒是「下次来问的最早时间」，不是「轮到你」的时刻。
+  - **依据**：官方 CLI（`~/.qoder-cn/bin/qoderclicn`）收到 `10605` 后把请求标记为
+    `model_queued`，然后按上游申报的间隔轮询队列状态，判据是
+    `isQueued === false && serviceAvailable !== false`，最多 3 次探测失败即放弃。
+    实测该端点（健康时段，CN）：`{"isQueued":false,"modelKey":"qfmodel",
+    "queueType":"p1","queueCount":0,"waitTime":0,"retryAfterSeconds":2,
+    "serviceAvailable":true}`。
+  - **为什么不加长宿主的重试阶梯**：`pi-ai` 那条路由没有 `providerRetryAfterMs` 通道
+    （#24），宿主只能在 5s→10s→20s 的阶梯里重试，撞不上上游的 30 秒窗口；唯一能让
+    「等 30 秒」真的等于 30 秒的地方就是插件自己这层。
+  - **边界**：总预算仍由配置项 `retry.queueWaitMs`（默认 60 秒）兜住；预算用尽、
+    探测连续失败或客户端断开，都原样把失败交给宿主去换号/重试。
+
+### 修复（同上，第二轮）
+
+- **排队从「一轮」改为「轮内循环」，每轮先按上游申报的 `retryAfterSeconds` 等，
+  再问队列端点**（对齐 qoder CLI 的 `recoveries >= 10`）。
+  - **现场（修完第一轮之后仍在发生）**：2026-11-24 13:27，另一个真机会话在
+    29 秒内又被宿主的重试阶梯打了 6 次，间隔 2/3/6/5/7/9 秒——一次都没有停到
+    上游要求的那 30 秒。原因是队列端点在高峰窗口回的是**全局**状态
+    （实测 `isQueued:false, serviceAvailable:true`），而聊天接口对同一个请求
+    仍回 `10605`：只问端点、只重发一次，等于把「这一刻没轮到你」判成「永远
+    轮不到」。
+  - **改法**：每轮先睡 `min(申报值, 剩余预算)` 再去问端点，问通就重发；重发
+    又被排队就进下一轮，直到预算用尽或轮次达到 10 轮。
+  - **诊断**：排队过程写进 `~/.dsh/.qoder-queue.log`（一行一次，含轮次、申报值、
+    端点答复、剩余预算）。宿主在 Web 上读不到 `ctx.logger`，没有这个文件就无法
+    回答「到底等没等」——上一轮修完仍然 502，正是缺了这条证据。
+  - **为什么先睡再问，而不是先问再睡**：申报值是「下次来问的最早时间」，端点
+    答的是「此刻的全局状态」；两者矛盾时只有申报值属于这次请求。
+
+### 修复（同上，第三轮）：把请求标识补齐
+
+- **每条请求都带 `X-Request-Id` / `X-Session-Id` / `X-Request-Set-Id`，排队状态
+  查询也用同一组 id**（来源：qoder CLI 1.1.96 的客户端管线，日志
+  `~/.qoder-cn/logs/latest/qodercli.log` 里它对同一个聊天端点带这三个头）。
+  - **现场**：CLI 在 13:43:16 走**同一个**端点
+    `/algo/api/v2/service/pro/sse/agent_chat_generation` 拿到 200（2059 ms），
+    而插件在同一分钟里被排队。差别不在端点，在请求标识：插件此前一个都不发，
+    排队状态查询还自己造了一个随机 `requestSetId` —— 端点只能回全局快照
+    （全局说 `isQueued:false`，同一个请求重发仍然 `10605`），于是「放行」永远
+    对不上「这一次」。
+  - **改法**：`chatStream` 生成一次 request/session/request-set 三个 id，写进
+    请求体与请求头，并在失败时随 `QoderUpstreamError.requestIds` 带出；
+    `getQueueStatus` 用这三个 id 与原 `requestSetId` 回去问。
+  - **文案**：排队等满预算后，失败文案追加
+    `(model_still_queued: waited 180s over N rounds)`，不再让用户读成「连不上
+    上游」。
+
+### 调整（同上）：等队预算 60 秒 → 180 秒
+
+- 实测排队窗口能连续持续 7 分钟以上：`~/.dsh/.qoder-queue.log` 在
+  2026-11-24 13:39–13:46 每 60 秒就被判死一次，而 qoder CLI 同一时段
+  （13:50:57 / 13:50:58 / 13:51:03，日志
+  `~/.qoder-cn/logs/runs/2026-11-24T13-50-33-806+08-00-3jvo26-p38651/qodercli.log`）
+  对**同一个端点**连续拿到 200（1225 / 3021 / 579 ms）。60 秒只够两轮，
+  等于把「窗口还没过」读成「永远不来」；180 秒给六轮。
+- 两处默认值同时改（`src/shim.ts` 的 `QUEUE_WAIT_MAX_MS`、
+  `src/index.ts` 的 `DEFAULT_QUEUE_WAIT_MS`），配置项 `retry.queueWaitMs` 仍然
+  优先。
+
 ## 1.27.2 (2026-11-24)
 
 > **修：Web 服务绑在 LAN 地址（如 `http://192.168.x.x:3080`）上时，「添加 PAT」必回

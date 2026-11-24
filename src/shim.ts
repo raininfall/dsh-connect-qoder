@@ -36,12 +36,15 @@
  * @module dsh-connect-qoder/shim
  */
 
+import { appendFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { timingSafeEqual } from 'node:crypto'
 import { randomBytes } from 'node:crypto'
-import type { QoderUpstreamClient, QoderChatDelta, QoderQueueState, UpstreamErrorKind } from './upstream.ts'
-import { QoderUpstreamError, isQoderUpstreamError, upstreamUnavailableOf } from './upstream.ts'
+import type { QoderUpstreamClient, QoderChatDelta, QoderQueueState, QoderRequestIds, UpstreamErrorKind } from './upstream.ts'
+import { QoderUpstreamError, isQoderUpstreamError } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
 import { shouldAnnounceFailover } from './failover-notice.ts'
 
@@ -164,8 +167,9 @@ export interface QoderShimOptions {
    */
   failoverGapMs?: number
   /**
-   * 上游说「在排队、等 N 秒再来」时，shim 自己先等掉这一次的上限，毫秒
-   * （issue #29）。默认 {@link QUEUE_WAIT_MAX_MS}，测试注入 0 关闭或注入小值。
+   * 上游说「在排队」时，shim 自己轮询队列状态端点的总预算，毫秒
+   * （issue #29 / #33）。默认 {@link QUEUE_WAIT_MAX_MS}，测试注入 0 关闭或
+   * 注入小值。
    *
    * ## 为什么要在 shim 里等，而不是把失败交给宿主
    *
@@ -211,14 +215,52 @@ const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
 const FAILOVER_ACCOUNT_GAP_MS = 2_000
 
 /**
- * 排队时 shim 自己最多等多久（issue #29）。
+ * 排队时 shim 自己最多等多久（issue #29，改为轮询后仍是同一个预算）。
  *
- * 取 60 秒：上游实测申报值多为 30 秒（`queueType: p3`），留一倍余量给
- * 「申报 45 秒」这类形态；再长的等待对用户来说已经等于卡死，交给宿主重试环
- * 与用户自己决定更诚实。超过这个值就原样抛给宿主，不做截断等待 ——
- * 「只等一半再重发」正是 issue #29 抱怨的那种行为。
+ * 取 180 秒：上游实测申报值多为 30 秒（`queueType: p1/p3`），实测的排队窗口
+ * 能连续持续 7 分钟以上（2026-11-24 13:39–13:46 插件每轮 60 秒等满就被拒，
+ * 而 qoder CLI 同一时间照常出字）。60 秒只够等两轮，等于把「窗口还有一会儿」
+ * 判成「永远不来」；180 秒给六轮，仍远短于用户可接受的卡死上限。预算内反复问
+ * 队列端点，越界就原样抛给宿主。
  */
-const QUEUE_WAIT_MAX_MS = 60_000
+const QUEUE_WAIT_MAX_MS = 180_000
+
+/**
+ * 队列端点没申报等待时长时的轮询间隔（毫秒）。
+ *
+ * 健康时段实测 `retryAfterSeconds: 2`，所以 2 秒既贴合上游节奏，也不会在
+ * 「字段缺席」时变成刷接口。默认 180 秒的预算下，最坏也就九十来次探测。
+ */
+const QUEUE_STATUS_FALLBACK_POLL_MS = 2_000
+
+/** 队列端点连续失败几次就放弃（对齐 qoder CLI 的同名上限）。 */
+const QUEUE_STATUS_MAX_POLL_FAILURES = 3
+
+/**
+ * 一个请求最多重发几次（对齐 qoder CLI 的 `recoveries >= 10`）。
+ *
+ * 每次重发都在预算内：`QUEUE_MAX_ROUNDS` 只挡「上游每轮都说放行、发包又被排
+ * 队」这种循环，真正的时长上限仍是 `queueWaitMaxMs`。
+ */
+const QUEUE_MAX_ROUNDS = 10
+
+/**
+ * 排队过程写进这个文件，一行一次，带时间戳。
+ *
+ * 为什么不只走 `ctx.logger`：宿主的日志出口在 Web 宿主上不可读（TunnelX
+ * 只重定向 stderr，`ctx.logger.warn` 去了别处），而「这一轮到底等没等、等了
+ * 多久、上游几次说放行」正是排查 502 的唯一证据。写失败不影响请求本身。
+ */
+const QUEUE_TRACE_PATH = join(homedir(), '.dsh', '.qoder-queue.log')
+
+/** 追加一行排队诊断；任何 IO 失败都吞掉——诊断不该拖垮请求。 */
+function queueTrace(line: string): void {
+  try {
+    appendFileSync(QUEUE_TRACE_PATH, `${new Date().toISOString()} ${line}\n`)
+  } catch {
+    // 目录不存在或没有写权限：诊断日志缺席比请求失败轻得多。
+  }
+}
 
 /**
  * 浏览器 Origin（存在时）必须指向回环。非浏览器客户端（插件自己的 fetch、
@@ -399,6 +441,111 @@ function isFailoverEligible(kind: UpstreamErrorKind): boolean {
     || kind === 'quota-exhausted'
     || kind === 'network'
     || kind === 'transient'
+}
+
+/**
+ * 轮询上游队列状态，等这个模型被真正放行（issue #33）。
+ *
+ * 判据是上游自己给的：`isQueued === false` 且 `serviceAvailable !== false`。
+ * `serviceAvailable: false` 单独出现**不是**「上游整体不可用」，只是「这一刻还
+ * 没轮到你」——官方 CLI 在同一个信封上就是继续轮询，而不是放弃。
+ *
+ * 返回 `true` 表示可以用同一个请求体重发；`false` 表示预算用尽、探测连续失败
+ * 或客户端断开，调用方应把原始失败交给宿主。
+ *
+ * @param options.upstream 上游客户端（只用到 `getQueueStatus`）。
+ * @param options.credential 本次服务账号的 PAT。
+ * @param options.modelKey 排队中的模型 key。
+ * @param options.queueType 上游信封里报的队列类型（可缺席）。
+ * @param options.budgetMs 总等待预算，毫秒；`<= 0` 时直接返回 false。
+ * @param options.signal 客户端信号：断开即放弃。
+ * @param options.logger 诊断日志出口。
+ * @param options.fallbackPollMs 上游没申报等待时长时的轮询间隔（测试可调小）。
+ * @param options.now 取时函数（测试注入假时钟）。
+ * @param options.sleep 可中断的等待函数（测试注入）。
+ * @returns 是否已放行。
+ */
+export async function waitForModelSlot(options: {
+  upstream: Pick<QoderUpstreamClient, 'getQueueStatus'>
+  credential: string
+  modelKey: string
+  queueType?: string
+  budgetMs: number
+  signal: AbortSignal
+  /**
+   * 排队中那次请求自己的标识（issue #34）。
+   *
+   * 队列端点要按 `requestSetId` 定位「我这一次」，否则答复是全局快照 ——
+   * 实测全局说 `isQueued:false`，同一个请求重发仍然 `10605`。
+   */
+  requestIds?: QoderRequestIds
+  logger?: (message: string) => void
+  fallbackPollMs?: number
+  /**
+   * 先睡多久再去问（毫秒）。给上游信封里申报的 `retryAfterSeconds` 用：
+   *
+   * 那个数字是「下次来问的最早时间」，而队列端点回的是**此刻**的全局状态。
+   * 高峰窗口里两者可以互相矛盾 —— 端点说 `serviceAvailable: true`，聊天接口
+   * 仍然回 `10605`。先按申报值睡掉，才不至于把「别来」读成「现在就来」。
+   */
+  minWaitMs?: number
+  now?: () => number
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}): Promise<boolean> {
+  const now = options.now ?? Date.now
+  const sleep = options.sleep ?? sleepAbortable
+  const fallbackPollMs = options.fallbackPollMs ?? QUEUE_STATUS_FALLBACK_POLL_MS
+  if (options.budgetMs <= 0) return false
+  const deadline = now() + options.budgetMs
+  let failures = 0
+  if (options.minWaitMs !== undefined && options.minWaitMs > 0) {
+    const waitMs = Math.min(options.minWaitMs, options.budgetMs)
+    queueTrace(`wait ${waitMs}ms before first queue probe (declared by upstream) model=${options.modelKey}`)
+    await sleep(waitMs, options.signal)
+    if (options.signal.aborted) return false
+  }
+  for (;;) {
+    if (options.signal.aborted) return false
+    const remaining = deadline - now()
+    if (remaining <= 0) return false
+    let status: QoderQueueState | undefined
+    try {
+      status = await options.upstream.getQueueStatus(options.credential, {
+        modelKey: options.modelKey,
+        ...options.queueType === undefined ? {} : { queueType: options.queueType },
+        ...options.requestIds === undefined
+          ? {}
+          : {
+              requestSetId: options.requestIds.requestSetId,
+              sessionId: options.requestIds.sessionId,
+              requestId: options.requestIds.requestId,
+            },
+        signal: options.signal,
+      })
+      failures = 0
+    } catch (error) {
+      if (options.signal.aborted) return false
+      failures += 1
+      // 连续失败说明「问不动上游」而不是「还在排队」：别把用户晾在一条
+      // 永远不返回的请求上，交给宿主的重试阶梯。
+      if (failures >= QUEUE_STATUS_MAX_POLL_FAILURES) {
+        options.logger?.(`shim: queue status polling failed ${failures} times, giving up`)
+        return false
+      }
+      queueTrace(`probe failed (${failures}/${QUEUE_STATUS_MAX_POLL_FAILURES}) model=${options.modelKey}: ${String((error as Error)?.message ?? error).slice(0, 120)}`)
+      await sleep(Math.min(fallbackPollMs, Math.max(1, deadline - now())), options.signal)
+      continue
+    }
+    if (status !== undefined) {
+      queueTrace(`probe model=${options.modelKey} isQueued=${String(status.isQueued)} serviceAvailable=${String(status.serviceAvailable)} retryAfter=${String(status.retryAfterSeconds)}`)
+    }
+    if (status !== undefined && status.isQueued === false && status.serviceAvailable !== false) return true
+    const declaredMs = status?.retryAfterSeconds !== undefined ? status.retryAfterSeconds * 1000 : fallbackPollMs
+    const waitMs = Math.min(declaredMs, deadline - now())
+    if (waitMs <= 0) return false
+    options.logger?.(`shim: still queued for ${options.modelKey}, polling again in ${waitMs}ms`)
+    await sleep(waitMs, options.signal)
+  }
 }
 
 /** 可中断的等待：signal 中止时立即结束，而不是睡满全程。 */
@@ -660,13 +807,18 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
     const gapMs = options.failoverGapMs ?? FAILOVER_ACCOUNT_GAP_MS
     const queueWaitMaxMs = options.queueWaitMaxMs ?? QUEUE_WAIT_MAX_MS
     /**
-     * 本轮请求是否已经用掉了「排队自己等一次」的额度（issue #29）。
+     * 排队重发轮次与总预算（issue #29 / #33 / #34）。
      *
-     * 每个**请求**只等一次：上游说「等 30 秒」，我们等 30 秒后重发；若重发
-     * 仍排队，就原样交给宿主 —— 继续等会让用户面对一条永远不返回的请求，
-     * 而宿主至少还能用剩余的重试预算做决定。
+     * 一轮 = 「按上游申报的时长等 → 问一次队列状态 → 放行就重发」。上游在高峰
+     * 窗口会连续几轮都回 `10605`：只做一轮等于把一次本可以等到的回答直接判死
+     * （用户实拍：宿主的 6 次重试在 16 秒内打光，从来没停到上游要求的那 30 秒）。
+     * 所以这里循环，但只循环到 `queueWaitMaxMs` 用尽或 {@link QUEUE_MAX_ROUNDS}
+     * 用完为止——无限重发会让一条请求永远不返回。
      */
-    let queueWaited = false
+    const queueDeadline = Date.now() + queueWaitMaxMs
+    let queueRounds = 0
+    /** 第一次进入排队等待的时刻（0 = 没排过队），只用于给用户的失败文案。 */
+    let queueSinceMs = 0
     // 换号成功后置为提示文案，在写出首帧时一次性消费（置回 undefined）。
     //
     // ⚠️ 采集时机在**换号之后**，不是每轮开头：首轮还没失败，开头采集拿不到
@@ -765,40 +917,45 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
           writeErrorChunk(res, requestId, created, model, error)
           return
         }
-        // 上游说「在排队、等 N 秒再来」时，先自己等掉这一次再重发（issue #29）。
+        // 上游说「在排队」时，轮询队列状态端点等到真正放行，再重发这条请求
+        // （issue #33）。
         //
-        // 判据都来自上游自己的字段：`queue.isQueued === true`、申报了正的等待
-        // 时长，且**上游不是整体拒服务**（issue #30）。
+        // 以前这里只做「睡掉上游申报的 retryAfterSeconds，再重发一次」，而且
+        // `serviceAvailable: false` 时连睡都不睡（#29/#30）。两条都对不上上游的
+        // 真实语义：`10605 / RESOURCE_LIMIT` 里的 30 秒是「下次来问的最早时间」，
+        // 不是「轮到你」的时刻；官方 qoder CLI 收到同一个码时并不睡死，而是
+        // `GET /algo/api/v2/service/ask/queue/status` 轮询到
+        // `isQueued: false && serviceAvailable !== false` 才重发 —— 免费模型
+        // 高峰窗口里能拿到回答的正是这条路径，只睡一次做不到。
         //
-        // 最后一条不能省：`serviceAvailable: false` 时同一个信封里 `isQueued`
-        // 照样是 `true`（现场 `queueCount: 0`、`subCode: RESOURCE_LIMIT`），但那
-        // 30 秒不是「轮到你」的时刻，只是下次探活的最早时间 —— 队列里没人，等
-        // 多久都不会轮到自己。而 `queueWaited` 是**请求内**的局部变量，宿主每次
-        // 重试都是新请求，所以「每请求只等一次」拦不住累积：一条用户请求会被
-        // 放大成 5 次 30 秒的白等（#30 现场）。
-        //
-        // 判据与「要不要换号」共用同一个纯函数，免得两处对同一个字段给出相反
-        // 的解读（#30 指出的不一致）。字段缺席时照旧等 —— 不推断。
-        //
-        // 三道闸门保证不会把请求变成永远不返回：
-        // ① 每个请求只等一次（`queueWaited`）；② 申报值必须 ≤ 上限；
-        // ③ 等待可中断（客户端断开立即放弃）。
-        if (
-          !queueWaited
-          && isQoderUpstreamError(error)
-          && error.queue?.isQueued === true
-          && !upstreamUnavailableOf(error.queue)
-          && queueWaitMaxMs > 0
-          && error.retryAfterMs !== undefined
-          && error.retryAfterMs > 0
-          && error.retryAfterMs <= queueWaitMaxMs
-        ) {
-          queueWaited = true
-          const waitMs = error.retryAfterMs
-          logger(`shim: upstream queued, waiting ${waitMs}ms before retrying ${key}`)
-          await sleepAbortable(waitMs, controller.signal)
-          if (controller.signal.aborted) return
-          continue
+        // 预算仍是 `queueWaitMaxMs`（默认 180 秒）：轮询可以问很多次，但总时长
+        // 有界；越界、探测连续失败或客户端断开，都原样把失败交给宿主去换号 /
+        // 重试，不做无限等待。
+        if (isQoderUpstreamError(error) && error.queue?.isQueued === true && queueWaitMaxMs > 0) {
+          const remainingMs = queueDeadline - Date.now()
+          if (remainingMs > 0 && queueRounds < QUEUE_MAX_ROUNDS) {
+            queueRounds += 1
+            if (queueSinceMs === 0) queueSinceMs = Date.now()
+            queueTrace(`queue round ${queueRounds} for ${key}: isQueued=${String(error.queue.isQueued)} serviceAvailable=${String(error.queue.serviceAvailable)} declared=${String(error.retryAfterMs)} remaining=${remainingMs}ms`)
+            const granted = await waitForModelSlot({
+              upstream,
+              credential: serving.pat,
+              modelKey: key,
+              ...error.queue.queueType === undefined ? {} : { queueType: error.queue.queueType },
+              budgetMs: remainingMs,
+              ...error.retryAfterMs === undefined ? {} : { minWaitMs: error.retryAfterMs },
+              ...error.requestIds === undefined ? {} : { requestIds: error.requestIds },
+              signal: controller.signal,
+              logger,
+            })
+            if (controller.signal.aborted) return
+            if (granted) {
+              logger(`shim: model slot granted for ${key}, resending (round ${queueRounds})`)
+              queueTrace(`queue round ${queueRounds} for ${key}: granted, resending`)
+              continue
+            }
+          }
+          queueTrace(`queue exhausted for ${key} after ${queueRounds} rounds, handing back to host`)
         }
         if (isQoderUpstreamError(error) && isFailoverEligible(error.kind) && !controller.signal.aborted) {
           // 每一次失败尝试都记测量，包括没有后继可试的最后一次——那正是下一个
@@ -876,7 +1033,13 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
           // 状态、宿主可分类的 code 与上游原文送进宿主的分类器。尝试过多个
           // 账号时在消息里注明数量——否则池子换过号仍失败读起来就像用户选定
           // 的那一个账号单独失败。
-          const note = tried.length > 1 ? ` (after trying ${tried.length} accounts)` : ''
+          const accountNote = tried.length > 1 ? ` (after trying ${tried.length} accounts)` : ''
+          // 排过队就明说排了多久：把「上游让你等」讲成「连不上上游」是这次
+          // 反复返工的原因（用户明确反对这种说法）。
+          const queueNote = queueRounds > 0
+            ? ` (model_still_queued: waited ${Math.round((Date.now() - queueSinceMs) / 1000)}s over ${queueRounds} rounds)`
+            : ''
+          const note = `${accountNote}${queueNote}`
           const mapped = ERROR_MAP[error.kind]
           writeJson(res, mapped.status, {
             error: {

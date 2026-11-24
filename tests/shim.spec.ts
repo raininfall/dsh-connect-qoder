@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { classifyPiAiError, hostRendersOwnCopy, verifyFixtureAgainstInstalledHost } from './host-piai.ts'
-import { createQoderShim, hostFailureMessage, hostFailureMessageOf, hostMessageText, retryAfterNote, type QoderShim, type QoderShimOptions, type QoderServingAccount } from '../src/shim.ts'
+import { createQoderShim, hostFailureMessage, hostFailureMessageOf, hostMessageText, retryAfterNote, waitForModelSlot, type QoderShim, type QoderShimOptions, type QoderServingAccount } from '../src/shim.ts'
 import { failoverNoticeText } from '../src/failover-notice.ts'
 import { QoderUpstreamError, classifyFailure, type QoderUpstreamClient, type UpstreamErrorKind } from '../src/upstream.ts'
 import { readFileSync } from 'node:fs'
@@ -1111,123 +1111,340 @@ describe('issue #26：shim 把排队证据递给宿主', () => {
   })
 })
 
-describe('issue #29：排队时 shim 自己等掉申报的时长，再交给宿主', () => {
+describe('issue #33：排队时轮询队列状态端点，放行后再重发', () => {
+  type QueueVerdict = { isQueued: boolean, serviceAvailable?: boolean, retryAfterSeconds?: number } | 'fail'
+
   /**
-   * 一个「第一次排队、第二次成功」的上游，并记录每次调用的时刻。
+   * 上游替身：`chatStream` 第一次抛排队信封，之后成功；`getQueueStatus` 按
+   * `verdicts` 依次应答（最后一个重复使用），并记录每次轮询的时刻。
    *
-   * `queue` 决定那条排队信封长什么样：默认是**真的在排队**（`serviceAvailable:
-   * true`、队列里有人）。issue #30 的形态（上游整体拒服务、`serviceAvailable:
-   * false`、`queueCount: 0`）必须显式传进来 —— 它曾经被当成「应该等」钉在测试
-   * 里，正是因为这里默认写了 `false` 却没人注意。
+   * `pollFailures` 用来验证「探测连续失败就放弃」：值为 N 时前 N 次直接抛错。
    */
-  function queuedThenOk(
-    retryAfterMs: number,
-    calls: number[] = [],
-    queue: { queueCount?: number, serviceAvailable?: boolean } = {},
-  ): QoderUpstreamClient {
+  function queuedUpstream(options: {
+    retryAfterMs: number
+    queue?: { queueCount?: number, serviceAvailable?: boolean }
+    verdicts?:QueueVerdict[]
+    pollFailures?: number
+    chatCalls?: number[]
+    pollCalls?: number[]
+  } = { retryAfterMs: 60 }): QoderUpstreamClient {
+    const chatCalls = options.chatCalls ?? []
+    const pollCalls = options.pollCalls ?? []
+    const verdicts: QueueVerdict[] = options.verdicts ?? [{ isQueued: false, serviceAvailable: true }]
+    let pollIndex = 0
+    let failuresLeft = options.pollFailures ?? 0
     return {
-      chatStream: async (_credential: string, _modelKey: string, _messages: unknown, options: { onDelta: (d: Delta) => void }) => {
-        calls.push(Date.now())
-        if (calls.length === 1) {
+      chatStream: async (_credential: string, _modelKey: string, _messages: unknown, streamOptions: { onDelta: (d: Delta) => void }) => {
+        chatCalls.push(Date.now())
+        if (chatCalls.length === 1) {
+          const queue = options.queue ?? {}
           throw new QoderUpstreamError(
             'transient',
             '上游信封错误: HTTP 4xx {"code":"10605"}',
             502,
             '10605',
-            retryAfterMs,
+            options.retryAfterMs,
             {
               isQueued: true,
               queueCount: queue.queueCount ?? 3,
-              queueType: 'p3',
-              retryAfterSeconds: retryAfterMs / 1000,
+              queueType: 'p1',
+              retryAfterSeconds: options.retryAfterMs / 1000,
               ...queue.serviceAvailable === undefined ? {} : { serviceAvailable: queue.serviceAvailable },
             },
           )
         }
-        options.onDelta(delta('Hello'))
+        streamOptions.onDelta(delta('Hello'))
+      },
+      getQueueStatus: async () => {
+        pollCalls.push(Date.now())
+        if (failuresLeft > 0) {
+          failuresLeft -= 1
+          throw new QoderUpstreamError('network', 'queue endpoint down')
+        }
+        const verdict = verdicts[Math.min(pollIndex, verdicts.length - 1)]!
+        pollIndex += 1
+        if (verdict === 'fail') throw new QoderUpstreamError('network', 'queue endpoint down')
+        return {
+          isQueued: verdict.isQueued,
+          ...verdict.serviceAvailable === undefined ? {} : { serviceAvailable: verdict.serviceAvailable },
+          ...verdict.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: verdict.retryAfterSeconds },
+        }
       },
     } as unknown as QoderUpstreamClient
   }
 
-  it('等满上游申报的时长后重发一次，这次不把失败交给宿主', async () => {
-    const calls: number[] = []
+  it('放行后重发，宿主看到 200 而不是排队失败', async () => {
+    const chatCalls: number[] = []
+    const pollCalls: number[] = []
     const failures: string[] = []
     const shim = await startShim({
-      upstream: queuedThenOk(120, calls, { serviceAvailable: true }),
+      upstream: queuedUpstream({ retryAfterMs: 60, chatCalls, pollCalls }),
       onServingFailure: (_id, kind) => { failures.push(kind) },
     })
     const resp = await chat(shim, {})
-    // 宿主看到的是 200（排队被插件消化掉了），而不是一次 502。
     expect(resp.status).toBe(200)
-    expect(calls).toHaveLength(2)
-    // 等待是**上游申报的那个时长**，不是宿主的 5 秒阶梯。
-    expect(calls[1]! - calls[0]!).toBeGreaterThanOrEqual(110)
+    expect(pollCalls).toHaveLength(1)
+    expect(chatCalls).toHaveLength(2)
     expect(failures).toEqual([])
   })
 
-  it('serviceAvailable 缺席时照旧等：不推断「整体不可用」', async () => {
-    const calls: number[] = []
-    const shim = await startShim({ upstream: queuedThenOk(120, calls) })
+  // issue #30 的现场形态（`isQueued: true` + `serviceAvailable: false`）：
+  // 以前被读成「上游整体不可用、等也没用」而直接失败；实际上那是「这一刻还
+  // 没轮到你」，官方 CLI 在同一个信封上继续轮询队列端点直到放行。
+  it('serviceAvailable: false 时继续轮询，放行后照样成功', async () => {
+    const chatCalls: number[] = []
+    const pollCalls: number[] = []
+    const shim = await startShim({
+      upstream: queuedUpstream({
+        retryAfterMs: 60,
+        queue: { queueCount: 0, serviceAvailable: false },
+        verdicts: [
+          { isQueued: true, serviceAvailable: false, retryAfterSeconds: 0.02 },
+          { isQueued: true, serviceAvailable: false, retryAfterSeconds: 0.02 },
+          { isQueued: false, serviceAvailable: true },
+        ],
+        chatCalls,
+        pollCalls,
+      }),
+      queueWaitMaxMs: 1_000,
+    })
     const resp = await chat(shim, {})
     expect(resp.status).toBe(200)
-    expect(calls).toHaveLength(2)
+    expect(pollCalls).toHaveLength(3)
+    expect(chatCalls).toHaveLength(2)
   })
 
-  // issue #30：`isQueued: true` + `serviceAvailable: false` 不是「排队」。
-  // 队列里一个人都没有（`queueCount: 0`），那 30 秒只是下次探活的最早时间，
-  // 等它不会让请求前进一步；而 `queueWaited` 是请求内局部变量，宿主每次重试
-  // 都是新请求 ⇒ 每轮都白等一次。
-  it('上游整体拒服务（serviceAvailable: false）时不等，原样交给宿主', async () => {
-    const calls: number[] = []
-    const failures: string[] = []
+  it('轮询间隔用上游申报的 retryAfterSeconds，而不是固定间隔', async () => {
+    const pollCalls: number[] = []
     const shim = await startShim({
-      upstream: queuedThenOk(120, calls, { queueCount: 0, serviceAvailable: false }),
-      onServingFailure: (_id, kind) => { failures.push(kind) },
+      upstream: queuedUpstream({
+        retryAfterMs: 60,
+        verdicts: [
+          { isQueued: true, serviceAvailable: true, retryAfterSeconds: 0.15 },
+          { isQueued: false, serviceAvailable: true },
+        ],
+        pollCalls,
+      }),
+      queueWaitMaxMs: 2_000,
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    expect(pollCalls).toHaveLength(2)
+    expect(pollCalls[1]! - pollCalls[0]!).toBeGreaterThanOrEqual(140)
+  })
+
+  it('预算用尽时不再重发，原样交给宿主', async () => {
+    const chatCalls: number[] = []
+    const shim = await startShim({
+      upstream: queuedUpstream({
+        retryAfterMs: 60,
+        verdicts: [{ isQueued: true, serviceAvailable: true, retryAfterSeconds: 0.02 }],
+        chatCalls,
+      }),
+      queueWaitMaxMs: 150,
     })
     const resp = await chat(shim, {})
     expect(resp.status).toBe(502)
-    // 关键：一次都没有重发，也没有把 120ms 等掉。
-    expect(calls).toHaveLength(1)
-    // 失败仍然按「排队证据 + 整体不可用」交给池子（由 liveRequestProbe 记成
-    // `unavailable`，而不是 `queued`）。
-    expect(failures).toEqual(['transient'])
+    expect(chatCalls).toHaveLength(1)
   })
 
-  it('申报值超过上限时不等待，原样交给宿主（不做「只等一半」）', async () => {
-    const calls: number[] = []
+  it('队列端点连续失败就放弃（不当成一直排队）', async () => {
+    const chatCalls: number[] = []
     const shim = await startShim({
-      // 上限压到 50ms，申报 5 秒 —— 远超上限。
-      queueWaitMaxMs: 50,
-      upstream: queuedThenOk(5_000, calls, { serviceAvailable: true }),
+      upstream: queuedUpstream({ retryAfterMs: 60, pollFailures: 10, chatCalls }),
+      queueWaitMaxMs: 5_000,
     })
     const resp = await chat(shim, {})
     expect(resp.status).toBe(502)
-    expect(calls).toHaveLength(1)
+    expect(chatCalls).toHaveLength(1)
   })
 
-  it('每个请求只等一次：连续排队就把失败交给宿主，不无限等', async () => {
-    const calls: number[] = []
+  it('连续多轮排队都放行、发包仍排队：预算用尽后交给宿主', async () => {
+    const chatCalls: number[] = []
     const upstream = {
       chatStream: async () => {
-        calls.push(Date.now())
+        chatCalls.push(Date.now())
         throw new QoderUpstreamError(
-          'transient', 'still queued', 502, '10605', 60,
-          { isQueued: true, queueCount: 5, retryAfterSeconds: 0.06, serviceAvailable: true },
+          'transient', 'still queued', 502, '10605', 20,
+          { isQueued: true, queueCount: 5, retryAfterSeconds: 0.02, serviceAvailable: true },
         )
       },
+      getQueueStatus: async () => ({ isQueued: false, serviceAvailable: true }),
     } as unknown as QoderUpstreamClient
-    const shim = await startShim({ upstream, queueWaitMaxMs: 1_000 })
+    const shim = await startShim({ upstream, queueWaitMaxMs: 200 })
     const resp = await chat(shim, {})
     expect(resp.status).toBe(502)
-    // 两次：第一次排队 → 等 → 重发；第二次仍排队但额度用完 ⇒ 交回宿主。
-    expect(calls).toHaveLength(2)
+    // 每轮一次重发，轮次受 `queueWaitMaxMs` 与轮上限双重约束。
+    expect(chatCalls.length).toBeGreaterThan(2)
+    expect(chatCalls.length).toBeLessThanOrEqual(11)
   })
 
-  it('queueWaitMaxMs: 0 时完全关掉等待（退回旧行为）', async () => {
-    const calls: number[] = []
-    const shim = await startShim({ queueWaitMaxMs: 0, upstream: queuedThenOk(120, calls) })
+  it('前两轮排队、第三轮放行就成功（不再一轮定生死）', async () => {
+    const chatCalls: number[] = []
+    let round = 0
+    const upstream = {
+      chatStream: async (_c: string, _m: string, _msg: unknown, streamOptions: { onDelta: (d: Delta) => void }) => {
+        chatCalls.push(Date.now())
+        round += 1
+        if (round < 3) {
+          throw new QoderUpstreamError(
+            'transient', 'queued', 502, '10605', 20,
+            { isQueued: true, queueCount: 5, retryAfterSeconds: 0.02, serviceAvailable: false },
+          )
+        }
+        streamOptions.onDelta(delta('Hello'))
+      },
+      getQueueStatus: async () => ({ isQueued: false, serviceAvailable: true }),
+    } as unknown as QoderUpstreamClient
+    const shim = await startShim({ upstream, queueWaitMaxMs: 5_000 })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    expect(chatCalls).toHaveLength(3)
+  })
+
+  it('轮与轮之间按上游申报的 retryAfterSeconds 等待', async () => {
+    const chatCalls: number[] = []
+    let round = 0
+    const upstream = {
+      chatStream: async (_c: string, _m: string, _msg: unknown, streamOptions: { onDelta: (d: Delta) => void }) => {
+        chatCalls.push(Date.now())
+        round += 1
+        if (round < 2) {
+          throw new QoderUpstreamError(
+            'transient', 'queued', 502, '10605', 120,
+            { isQueued: true, queueCount: 5, retryAfterSeconds: 0.12, serviceAvailable: false },
+          )
+        }
+        streamOptions.onDelta(delta('Hello'))
+      },
+      getQueueStatus: async () => ({ isQueued: false, serviceAvailable: true }),
+    } as unknown as QoderUpstreamClient
+    const shim = await startShim({ upstream, queueWaitMaxMs: 5_000 })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    expect(chatCalls[1]! - chatCalls[0]!).toBeGreaterThanOrEqual(110)
+  })
+
+  it('queueWaitMaxMs: 0 时完全不轮询（退回旧行为）', async () => {
+    const chatCalls: number[] = []
+    const pollCalls: number[] = []
+    const shim = await startShim({
+      queueWaitMaxMs: 0,
+      upstream: queuedUpstream({ retryAfterMs: 60, chatCalls, pollCalls }),
+    })
     const resp = await chat(shim, {})
     expect(resp.status).toBe(502)
-    expect(calls).toHaveLength(1)
+    expect(pollCalls).toHaveLength(0)
+    expect(chatCalls).toHaveLength(1)
+  })
+})
+
+describe('waitForModelSlot（issue #33）：轮询判据与预算', () => {
+  function fakeUpstream(verdicts: Array<{ isQueued: boolean, serviceAvailable?: boolean, retryAfterSeconds?: number } | 'fail'>) {
+    let index = 0
+    return {
+      polls: 0,
+      getQueueStatus: async () => {
+        const verdict = verdicts[Math.min(index, verdicts.length - 1)]!
+        index += 1
+        if (verdict === 'fail') throw new QoderUpstreamError('network', 'boom')
+        return {
+          isQueued: verdict.isQueued,
+          ...verdict.serviceAvailable === undefined ? {} : { serviceAvailable: verdict.serviceAvailable },
+          ...verdict.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: verdict.retryAfterSeconds },
+        }
+      },
+    }
+  }
+
+  it('isQueued:false && serviceAvailable:true 立即放行，不等', async () => {
+    let slept = 0
+    const upstream = fakeUpstream([{ isQueued: false, serviceAvailable: true }])
+    const granted = await waitForModelSlot({
+      upstream: upstream as unknown as Pick<QoderUpstreamClient, 'getQueueStatus'>,
+      credential: 'pt-test',
+      modelKey: 'qfmodel',
+      budgetMs: 1_000,
+      signal: new AbortController().signal,
+      sleep: async (ms) => { slept += ms },
+    })
+    expect(granted).toBe(true)
+    expect(slept).toBe(0)
+  })
+
+  it('serviceAvailable 缺席但 isQueued:false 也算放行（不推断不可用）', async () => {
+    const upstream = fakeUpstream([{ isQueued: false }])
+    const granted = await waitForModelSlot({
+      upstream: upstream as unknown as Pick<QoderUpstreamClient, 'getQueueStatus'>,
+      credential: 'pt-test',
+      modelKey: 'qfmodel',
+      budgetMs: 1_000,
+      signal: new AbortController().signal,
+      sleep: async () => {},
+    })
+    expect(granted).toBe(true)
+  })
+
+  it('minWaitMs：先睡掉上游申报的时长，再去问', async () => {
+    const waits: number[] = []
+    const upstream = fakeUpstream([{ isQueued: false, serviceAvailable: true }])
+    const granted = await waitForModelSlot({
+      upstream: upstream as unknown as Pick<QoderUpstreamClient, 'getQueueStatus'>,
+      credential: 'pt-test',
+      modelKey: 'qfmodel',
+      budgetMs: 10_000,
+      minWaitMs: 30_000,
+      signal: new AbortController().signal,
+      sleep: async (ms) => { waits.push(ms) },
+    })
+    expect(granted).toBe(true)
+    // 申报 30 秒但预算是 10 秒：只睡预算那么多，不越界。
+    expect(waits).toEqual([10_000])
+  })
+
+  it('预算为 0 时一次都不问', async () => {
+    const upstream = fakeUpstream([{ isQueued: false, serviceAvailable: true }])
+    const granted = await waitForModelSlot({
+      upstream: upstream as unknown as Pick<QoderUpstreamClient, 'getQueueStatus'>,
+      credential: 'pt-test',
+      modelKey: 'qfmodel',
+      budgetMs: 0,
+      signal: new AbortController().signal,
+      sleep: async () => {},
+    })
+    expect(granted).toBe(false)
+  })
+
+  it('连续三次探测失败后放弃', async () => {
+    const upstream = fakeUpstream(['fail', 'fail', 'fail'])
+    const granted = await waitForModelSlot({
+      upstream: upstream as unknown as Pick<QoderUpstreamClient, 'getQueueStatus'>,
+      credential: 'pt-test',
+      modelKey: 'qfmodel',
+      budgetMs: 10_000,
+      signal: new AbortController().signal,
+      sleep: async () => {},
+    })
+    expect(granted).toBe(false)
+  })
+
+  it('等待用上游申报的秒数，没有申报就用兜底间隔', async () => {
+    const waits: number[] = []
+    const upstream = fakeUpstream([
+      { isQueued: true, serviceAvailable: true, retryAfterSeconds: 7 },
+      { isQueued: true, serviceAvailable: true },
+      { isQueued: false, serviceAvailable: true },
+    ])
+    const granted = await waitForModelSlot({
+      upstream: upstream as unknown as Pick<QoderUpstreamClient, 'getQueueStatus'>,
+      credential: 'pt-test',
+      modelKey: 'qfmodel',
+      budgetMs: 100_000,
+      signal: new AbortController().signal,
+      fallbackPollMs: 2_000,
+      sleep: async (ms) => { waits.push(ms) },
+    })
+    expect(granted).toBe(true)
+    expect(waits).toEqual([7_000, 2_000])
   })
 })

@@ -268,12 +268,14 @@ const poolConfig = z.object({
  * 配置（schema 默认 0）一上来就关掉全部重试，那是静默的行为变化。
  */
 /**
- * 「上游排队时插件自己等多久」的默认上限（毫秒，issue #29）。
+ * 「上游排队时插件自己等多久」的默认上限（毫秒，issue #29 / #34）。
  *
- * 取 60 秒：上游实测申报值多为 30 秒（`queueType: p3`），留一倍余量；再长的
- * 申报值不做截断等待，原样交回宿主决定。
+ * 取 180 秒：上游实测申报值多为 30 秒（`queueType: p3`），而**排队窗口本身**
+ * 实测能连续持续 7 分钟以上（2026-11-24 13:39–13:46，插件每轮 60 秒等满就被
+ * 判死，qoder CLI 同一时段照常出字）。60 秒只够等两轮，等于把「窗口还有一会」
+ * 读成「永远不来」；180 秒给六轮，仍远短于用户可接受的卡死上限。
  */
-const DEFAULT_QUEUE_WAIT_MS = 60_000
+const DEFAULT_QUEUE_WAIT_MS = 180_000
 
 const regionRetryConfig = z.object({
   /** 最多重试几次（0 = 跟随宿主默认）。 */  maxRetries: z.number().step(1).min(0).default(0).description('最多原地重试几次（0 = 跟随宿主默认）'),

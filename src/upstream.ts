@@ -61,6 +61,8 @@ export interface QoderRegionConfig {
   chatPath: string
   /** 模型目录端点。 */
   modelsPath: string
+  /** 模型队列状态端点（收到 `10605` 后轮询它等到放行）。 */
+  queueStatusPath: string
   /** jobToken 交换端点。 */
   jobTokenPath: string
   /** 每日签到的活动列表端点（sash 的 v1 campaigns）。 */
@@ -157,6 +159,16 @@ export type QoderCheckinOutcome =
 
 const CHAT_PATH = '/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1'
 /**
+ * 模型队列状态端点（qoder CLI 的 `inference.queue.getStatus`）。
+ *
+ * 上游用 `10605 / RESOURCE_LIMIT` 回「这条请求在排队」时，真正的「轮到你」要再
+ * 问这个端点一次：`isQueued: false` 且 `serviceAvailable !== false` 才是放行。
+ * 它挂在**网关**（chat 同一台主机）的 `/algo` 前缀下——只写
+ * `/api/v2/service/ask/queue/status` 会 404，实测 `gateway` 上两条路径
+ * 只有带 `/algo` 前缀的那条返回 200。
+ */
+const QUEUE_STATUS_PATH = '/algo/api/v2/service/ask/queue/status'
+/**
  * 每日签到走 `sash` 的**活动**接口。路径里没有「签到」二字（叫 campaigns），
  * 所以照着 checkin / signin / reward 猜永远猜不到——实测猜了 13 个全 404。
  * 注意是 **v1**（用量那套是 v2）。
@@ -216,6 +228,7 @@ export const QODER_REGIONS: Readonly<Record<QoderRegion, QoderRegionConfig>> = {
     openapi: 'https://openapi.qoder.com.cn',
     chatPath: CHAT_PATH,
     modelsPath: MODELS_PATH,
+    queueStatusPath: QUEUE_STATUS_PATH,
     jobTokenPath: JOB_TOKEN_PATH,
     campaignsPath: CAMPAIGNS_PATH,
     requiresDeviceRisk: false,
@@ -225,6 +238,7 @@ export const QODER_REGIONS: Readonly<Record<QoderRegion, QoderRegionConfig>> = {
     openapi: 'https://openapi.qoder.sh',
     chatPath: CHAT_PATH,
     modelsPath: '/algo/api/v2/model/list?Encode=1',
+    queueStatusPath: QUEUE_STATUS_PATH,
     jobTokenPath: '/algo/api/v3/user/jobToken?Encode=1',
     campaignsPath: CAMPAIGNS_PATH,
     requiresDeviceRisk: true,
@@ -273,7 +287,24 @@ export class QoderUpstreamError extends Error {
    * （用户实拍：账号完全正常，六个模型同时可用）。
    */
   readonly queue?: QoderQueueState | undefined
-  constructor(kind: UpstreamErrorKind, message: string, status = 0, code?: string, retryAfterMs?: number, queue?: QoderQueueState) {
+  /**
+   * 这次请求自己的三个标识，出错时一并带出。
+   *
+   * 队列端点按 `requestSetId` 定位**这一次**请求；不带它去问，拿到的是队列的
+   * 全局快照（实测：全局说 `isQueued:false`，同一个请求重发仍然 `10605`）。
+   * qoder CLI 的做法是把 `X-Request-Set-ID` / `X-Session-ID` 一路带着，状态
+   * 查询里也用同一组 id。
+   */
+  readonly requestIds?: QoderRequestIds | undefined
+  constructor(
+    kind: UpstreamErrorKind,
+    message: string,
+    status = 0,
+    code?: string,
+    retryAfterMs?: number,
+    queue?: QoderQueueState,
+    requestIds?: QoderRequestIds,
+  ) {
     super(message)
     this.name = 'QoderUpstreamError'
     this.kind = kind
@@ -285,7 +316,17 @@ export class QoderUpstreamError extends Error {
     if (queue !== undefined) {
       this.queue = queue
     }
+    if (requestIds !== undefined) {
+      this.requestIds = requestIds
+    }
   }
+}
+
+/** 一次上游请求的三个标识（都随请求头与请求体一起下发）。 */
+export interface QoderRequestIds {
+  requestId: string
+  requestSetId: string
+  sessionId: string
 }
 
 /**
@@ -807,16 +848,19 @@ export class QoderUpstreamClient {
     if (options.tools !== undefined) {
       template.tools = options.tools
     }
-    template.request_id = randomId()
-    template.chat_record_id = template.request_id
-    template.request_set_id = randomId()
+    const requestId = randomId()
+    template.request_id = requestId
+    template.chat_record_id = requestId
+    const requestSetId = randomId()
+    template.request_set_id = requestSetId
     // issue #42：`session_id` 是「会话」标识，不是单次请求标识 —— 它在同一场
     // 会话内必须稳定，否则 Qoder 的 prompt cache 每轮换桶、100% 失效，长对话
     // 每轮都为整段历史重复付全价。request_id / request_set_id / business.id
     // 每轮换新仍然正确（它们是单次请求标识）。
-    template.session_id = options.sessionId !== undefined && options.sessionId !== ''
+    const sessionId = options.sessionId !== undefined && options.sessionId !== ''
       ? options.sessionId
       : randomId()
+    template.session_id = sessionId
     template.business.id = randomId()
     template.business.name = prompt.slice(0, 30) || 'hi'
     template.business.begin_at = Date.now()
@@ -845,6 +889,11 @@ export class QoderUpstreamClient {
       'cosy-machinetoken': holder.session.machineToken,
       'x-model-key': modelKey,
       'x-model-source': 'system',
+      // qoder CLI 的客户端管线在**每个**请求上都带这三个头；缺了它们，上游
+      // 只能把这次请求当成无归属的散请求，排队状态也无法按请求定位。
+      'x-request-id': requestId,
+      'x-session-id': sessionId,
+      'x-request-set-id': requestSetId,
     }
 
     const resp = await this.fetchImpl(url, {
@@ -868,6 +917,8 @@ export class QoderUpstreamClient {
         retryAfterMsOf(errText) ?? retryAfterMsOfHeader(resp.headers.get('retry-after')),
         // issue #26：排队证据（`isQueued`）与重试间隔在同一个信封里，一并带出。
         queueOf(errText),
+        // 这三个 id 是「回去问队列状态」的钥匙（issue #34）。
+        { requestId, requestSetId, sessionId },
       )
     }
     if (!resp.body) {
@@ -1191,7 +1242,54 @@ export class QoderUpstreamClient {
     return undefined
   }
 
-  private async bearerGet(holder: QoderSessionHolder, url: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  /**
+   * 查询模型队列状态：`GET {gateway}{queueStatusPath}?requestSetId=…&modelKey=…`。
+   *
+   * 上游回 `10605 / RESOURCE_LIMIT` 时只说「你被排进队了」，放行时刻要再问这个
+   * 端点。实测响应（健康时段，2026-11-24 CN）：
+   * `{"isQueued":false,"modelKey":"qfmodel","queueType":"p1","queueCount":0,
+   *   "waitTime":0,"retryAfterSeconds":2,"serviceAvailable":true}`。
+   *
+   * `requestSetId` 用本地新生成的 UUID：实测上游不校验它与排队那次请求的对应
+   * 关系（拿随机值也能拿到该模型的真实队列状态），而原请求的 `request_set_id`
+   * 在 `chatStream` 内部生成、没有回传通道。
+   *
+   * 返回 undefined 表示上游没提队列字段（不是「没排队」）——调用方据此决定
+   * 是继续问还是放弃，不许自己编。
+   */
+  async getQueueStatus(
+    credential: string,
+    query: {
+      modelKey: string
+      queueType?: string
+      requestSetId?: string
+      /** 与 {@link requestSetId} 同一组标识（`X-Session-ID`）。 */
+      sessionId?: string
+      /** 单次请求标识（`X-Request-ID`）。 */
+      requestId?: string
+      signal?: AbortSignal
+    },
+  ): Promise<QoderQueueState | undefined> {
+    const holder = await this.ensureSession(credential)
+    const requestSetId = query.requestSetId ?? randomId()
+    const search = new URLSearchParams({ requestSetId, modelKey: query.modelKey })
+    if (query.queueType !== undefined && query.queueType !== '') search.set('queueType', query.queueType)
+    const url = `${this.region.gateway}${this.region.queueStatusPath}?${search.toString()}`
+    // qoder CLI 在状态查询上也带这三个头（`X-Request-Set-ID` / `X-Session-ID` /
+    // `X-Request-ID`）；不带时端点的答复与这一次请求无关。
+    const requestHeaders: Record<string, string> = { 'x-request-set-id': requestSetId }
+    if (query.sessionId !== undefined && query.sessionId !== '') requestHeaders['x-session-id'] = query.sessionId
+    if (query.requestId !== undefined && query.requestId !== '') requestHeaders['x-request-id'] = query.requestId
+    const data = await this.bearerGet(holder, url, query.signal, requestHeaders)
+    return queueOf(JSON.stringify(data))
+  }
+
+  private async bearerGet(
+    holder: QoderSessionHolder,
+    url: string,
+    signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
     const pathSig = pathSigFrom(url)
     const payloadB64 = buildPayloadB64(holder.session.info)
     const date = String(Math.floor(Date.now() / 1000))
@@ -1208,6 +1306,7 @@ export class QoderUpstreamClient {
       'cosy-version': COSY_VERSION_HEADER,
       'cosy-machineid': holder.session.machineId,
       'cosy-machinetoken': holder.session.machineToken,
+      ...extraHeaders,
     }
     const resp = await this.fetchImpl(url, {
       headers,
