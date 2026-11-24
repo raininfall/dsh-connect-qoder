@@ -221,11 +221,16 @@ describe('本机组件探测', () => {
     delete process.env[UMID_PATH_ENV]
     const cn = findDeviceRiskComponent('cn')
     const global = findDeviceRiskComponent('global')
-    // 组件存在时，各自的优先路径必须命中自己那一侧（设备身份与区域绑定）。
-    // macOS 路径带 `.app`（`Qoder CN.app` / `Qoder.app`），Windows 路径带
-    // `Programs\Qoder CN\` / `Programs\Qoder\` —— 断言只认目录名里的 App 名。
-    if (cn !== undefined) expect(cn).toMatch(/Qoder CN/i)
-    if (global !== undefined) expect(global).toMatch(/[\\/]Qoder([\\/]|\.app)/i)
+    // 命中的必须是 Qoder 系组件。两侧**都装了**才断言各取各的（设备身份与区域
+    // 绑定）；只装一侧时另一侧按候选表回退到已装的那一份 —— macOS 上只装
+    // `Qoder CN.app` 是常见形态，把这种回退判成错位，等于要求每台机器两侧都装。
+    if (cn !== undefined) expect(cn).toMatch(/Qoder CN|[\\/]Qoder([\\/]|\.app)/i)
+    if (global !== undefined) expect(global).toMatch(/[\\/]Qoder( CN)?([\\/]|\.app)/i)
+    const bothApps = existsSync('/Applications/Qoder.app') && existsSync('/Applications/Qoder CN.app')
+    if (bothApps) {
+      expect(cn).toMatch(/Qoder CN\.app/i)
+      expect(global).toMatch(/[\\/]Qoder\.app/i)
+    }
   })
 })
 
