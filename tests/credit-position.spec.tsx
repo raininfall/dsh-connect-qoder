@@ -27,6 +27,8 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   nextRegionCampaignsShown,
+  nextRegionConfirmPaidCredits,
+  regionConfirmPaidCreditsOf,
   nextRegionCreditPosition,
   regionCampaignsShownOf,
   regionCreditPositionOf,
@@ -159,6 +161,16 @@ describe('积分读数席位', () => {
     expect(regionCampaignsShownOf(creditsOff, 'cn')).toBe(false)
     // 兄弟区域不受影响。
     expect(regionCampaignsShownOf({ cn: { showCampaigns: false }, global: {} }, 'global')).toBe(true)
+  })
+
+  it('付费确认开关默认关闭，读写往返且保留兄弟字段', () => {
+    // Billing general Credits is explicit consent: absence must read false.
+    expect(regionConfirmPaidCreditsOf({ cn: {} }, 'cn')).toBe(false)
+    const regions = nextRegionConfirmPaidCredits({ cn: { accountId: 'a1', showCampaigns: true } }, 'cn', true)
+    expect(regionConfirmPaidCreditsOf({ regions }, 'cn')).toBe(true)
+    expect((regions.cn as Record<string, unknown>).accountId).toBe('a1')
+    expect((regions.cn as Record<string, unknown>).showCampaigns).toBe(true)
+    expect(regionConfirmPaidCreditsOf({ regions }, 'global')).toBe(false)
   })
 
   it('volatile 包装下的值也能读出正确席位（代理的 === 陷阱）', () => {

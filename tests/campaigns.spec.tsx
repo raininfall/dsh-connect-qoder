@@ -414,3 +414,89 @@ describe('活动区', () => {
     container.remove()
   })
 })
+
+
+describe('付费确认开关（通用 Credits）', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('默认关闭；勾选即写入宿主保存端点，且保留兄弟字段', async () => {
+    setUiLanguage('zh-CN')
+    const saves: Record<string, unknown>[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/usage')) {
+        return { ok: true, status: 200, json: async () => ({
+          status: 'signed-in', region: 'cn', enabled: true,
+          showCreditsInMainUi: true, showCampaigns: true, confirmPaidCredits: false,
+          accounts: [{ id: 'a1', accountName: 'A1', source: 'settings', selected: true }],
+          models: [], enabledModelKeys: [], offModelKeys: [], imageModelKeys: [],
+        }) } as Response
+      }
+      if (url.includes('/campaigns')) return { ok: true, status: 200, json: async () => feed() } as Response
+      if (url.includes('__save') || url.includes('/settings')) {
+        saves.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return { ok: true, status: 200, json: async () => ({}) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const wrote = { cn: { accountId: 'a1', showCreditsInMainUi: true } }
+    const settingsScope: any = {
+      getSnapshot: () => ({ status: 'ready', value: { regions: wrote }, writable: true }),
+      subscribe: () => () => {},
+      set: async () => true,
+    }
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => { root.render(React.createElement(QoderCard, { t: zhT(), view: 'page', settingsScope })) })
+      for (let i = 0; i < 3; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+      const box = container.querySelector<HTMLInputElement>('input.dsm-qoder-confirm-paid-credits-check')
+      expect(box).not.toBeNull()
+      expect(box!.checked).toBe(false)
+      await act(async () => { box!.click() })
+      await act(async () => { await Promise.resolve() })
+      const writes = saves
+        .filter(entry => (entry as { field?: unknown }).field === 'regions')
+        .map(entry => (entry as { value?: Record<string, unknown> }).value)
+        .filter((value): value is Record<string, unknown> => value !== undefined)
+      expect(writes.length).toBeGreaterThan(0)
+      const cn = writes[0]!.cn as Record<string, unknown>
+      expect(cn.confirmPaidCredits).toBe(true)
+      expect(cn.accountId).toBe('a1')
+      expect(cn.showCreditsInMainUi).toBe(true)
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+    }
+  })
+
+  it('usage 缺席 confirmPaidCredits（旧宿主）时保持关闭 —— 缺席读成「不花钱」', async () => {
+    setUiLanguage('zh-CN')
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/usage')) {
+        return { ok: true, status: 200, json: async () => ({
+          status: 'signed-in', region: 'cn', enabled: true, showCreditsInMainUi: true,
+          accounts: [{ id: 'a1', accountName: 'A1', source: 'settings', selected: true }],
+          models: [], enabledModelKeys: [], offModelKeys: [], imageModelKeys: [],
+        }) } as Response
+      }
+      if (url.includes('/campaigns')) return { ok: true, status: 200, json: async () => feed() } as Response
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => { root.render(React.createElement(QoderCard, { t: zhT(), view: 'page' })) })
+      for (let i = 0; i < 3; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+      const box = container.querySelector<HTMLInputElement>('input.dsm-qoder-confirm-paid-credits-check')
+      expect(box).not.toBeNull()
+      expect(box!.checked).toBe(false)
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+    }
+  })
+})

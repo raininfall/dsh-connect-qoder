@@ -341,6 +341,25 @@ export async function writeRegionCampaignsShown(
 }
 
 /**
+ * Write one region's paid-credits confirmation switch, with the same
+ * landed-check. This toggle changes billing (general Credits after code 147),
+ * so the read-back verification is even more important than for content
+ * switches: a checkbox showing ON after a silently dropped write would let the
+ * user believe a later request still refuses to spend.
+ */
+export async function writeRegionConfirmPaidCredits(
+  scope: QoderAccountScope,
+  region: QoderWebRegion,
+  confirmed: boolean,
+  slot: Record<string, unknown>,
+): Promise<void> {
+  await writeField(scope, 'regions', region, slot, readBack => {
+    const stored = readBack as Record<string, unknown> | null | undefined
+    return stored !== null && stored !== undefined && stored['confirmPaidCredits'] === confirmed
+  })
+}
+
+/**
  * Write one region's credit-readout SEAT, with the same landed-check.
  *
  * The read-back check matters for the same measured reason it does for the

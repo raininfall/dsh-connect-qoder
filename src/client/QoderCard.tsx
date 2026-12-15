@@ -61,6 +61,7 @@ import type { QoderAccountScope } from './account-selection.ts'
 import {
   writeAccountSlot,
   writeRegionCampaignsShown,
+  writeRegionConfirmPaidCredits,
   writeRegionCreditPosition,
   writeRegionCreditsShown,
   writeRegionEnabled,
@@ -970,6 +971,20 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   }
 
   /**
+   * 允许 code 147 后用通用 Credits 结算。
+   *
+   * 这是计费开关而不是内容开关：勾选前默认关闭，写入同样走整槽保存与
+   * 落地校验，避免宿主静默丢写后界面假装已开启。
+   */
+  function toggleConfirmPaidCredits(on: boolean): void {
+    if (scope === undefined) return
+    setSiblingBusy(true)
+    void writeRegionConfirmPaidCredits(scope, activeRegion, on, slotWith(scope, activeRegion, { confirmPaidCredits: on })).finally(() => {
+      if (mounted.current) setSiblingBusy(false)
+    })
+  }
+
+  /**
    * Move this region's readout to another seat.
    *
    * A settings write, not a slot re-registration: both seats are registered
@@ -1584,6 +1599,21 @@ export function QoderCard(props: QoderCardProps): ReactElement {
               <span className="dsm-qoder-pref-hint">{t('row.showCampaignsHint')}</span>
             </span>
           </label>
+          {/* 付费确认：与活动开关同属本区域偏好，但默认关闭且影响计费。
+              独立类名避免与积分/活动开关的测试选择器冲突。 */}
+          <label className="dsm-qoder-pref dsm-qoder-confirm-paid-credits-pref" title={t('row.confirmPaidCreditsHint')}>
+            <input
+              type="checkbox"
+              className="dsm-qoder-confirm-paid-credits-check"
+              checked={regionOn && confirmPaidCreditsOf(usage)}
+              disabled={!regionOn || !canWrite(scope) || siblingBusy || poolBusy}
+              onChange={(event) => { toggleConfirmPaidCredits(event.target.checked) }}
+            />
+            <span className="dsm-qoder-pref-copy">
+              <span className="dsm-qoder-pref-label">{t('row.confirmPaidCredits')}</span>
+              <span className="dsm-qoder-pref-hint">{t('row.confirmPaidCreditsHint')}</span>
+            </span>
+          </label>
           <label className="dsm-qoder-pref dsm-qoder-sidebar-panel-pref" title={t('row.sidebarPanelHint')}>
             <input
               type="checkbox"
@@ -1708,6 +1738,18 @@ function campaignsShownOf(usage: QoderWebUsage | undefined): boolean {
   if (usage === undefined) return true
   if (usage.status === 'error') return true
   return usage.showCampaigns !== false
+}
+
+/**
+ * Whether this region confirmed paying with general Credits after code 147.
+ *
+ * Read from the HOST's answer; absent (old host, error document, undefined) is
+ * OFF because this changes billing and requires explicit consent.
+ */
+function confirmPaidCreditsOf(usage: QoderWebUsage | undefined): boolean {
+  if (usage === undefined) return false
+  if (usage.status === 'error') return false
+  return usage.confirmPaidCredits === true
 }
 
 function creditsShownOf(usage: QoderWebUsage | undefined): boolean {

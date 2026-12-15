@@ -22,6 +22,7 @@ import {
   QODER_ACCOUNTS_PATH,
   QODER_ACCOUNTS_REFRESH_PATH,
   QODER_CAMPAIGNS_PATH,
+  QODER_LOCAL_USAGE_PATH,
   QODER_MODELS_REFRESH_PATH,
   QODER_POOL_PATH,
   QODER_PROBE_PATH,
@@ -141,9 +142,12 @@ function transferDeps(overrides: Partial<QoderTransferDeps> = {}): QoderTransfer
   }
 }
 
+type RouteHandler = (req: unknown, res: unknown) => Promise<void> | void
+
 interface CapturedEntry {
   path: string
-  handler: (req: unknown, res: unknown) => Promise<void> | void
+  handler?: RouteHandler
+  resource?: (request: Request) => Promise<Response>
 }
 
 /** Mount against a fake webServer and return the captured handlers. */
@@ -169,10 +173,17 @@ async function mountRoutes(depsFor: QoderWebRouteDeps = deps()): Promise<Capture
 }
 
 /** Find one handler by path. */
-function findHandler(captured: CapturedEntry[], path: string): CapturedEntry['handler'] {
+function findHandler(captured: CapturedEntry[], path: string): RouteHandler {
   const found = captured.find(entry => entry.path === path)
-  if (found === undefined) throw new Error(`route ${path} was not registered`)
+  if (found === undefined || found.handler === undefined) throw new Error(`route ${path} was not registered`)
   return found.handler
+}
+
+/** Find one resource route by path. */
+function findResource(captured: CapturedEntry[], path: string): (request: Request) => Promise<Response> {
+  const found = captured.find(entry => entry.path === path)
+  if (found === undefined || found.resource === undefined) throw new Error(`resource route ${path} was not registered`)
+  return found.resource
 }
 
 /** Minimal request; an absent Origin header reads as loopback. */
@@ -225,10 +236,11 @@ function response(): {
 }
 
 describe('registerQoderWebRoutes registration', () => {
-  it('mounts the usage, account-credits, campaigns, model-refresh, accounts-refresh, accounts, probe, pool, transfer, and save routes', async () => {
+  it('mounts the usage, host-local usage, account-credits, campaigns, model-refresh, accounts-refresh, accounts, probe, pool, transfer, and save routes', async () => {
     const captured = await mountRoutes()
     expect(captured.map(entry => entry.path)).toEqual([
       QODER_USAGE_PATH,
+      QODER_LOCAL_USAGE_PATH,
       QODER_ACCOUNT_CREDITS_PATH,
       QODER_CAMPAIGNS_PATH,
       QODER_MODELS_REFRESH_PATH,
@@ -321,6 +333,26 @@ describe('usage route', () => {  it('answers 200 with a signed-in document for t
     expect(status()).toBe(405)
   })
 
+  it('answers the same document from the host-local resource route', async () => {
+    // DSH 0.3 的路由默认要浏览器会话；宿主侧插件没有 cookie，只能走
+    // webServer.readResource，而它只分发 resource 路由。所以这份文档必须在
+    // /local/usage 上有一份 resource 形态，且内容与浏览器那条一致。
+    const captured = await mountRoutes()
+    const local = findResource(captured, QODER_LOCAL_USAGE_PATH)
+    const answer = await local(new Request(`http://127.0.0.1:3080${QODER_LOCAL_USAGE_PATH}?region=global`))
+    expect(answer.status).toBe(200)
+    expect(answer.headers.get('content-type')).toBe('application/json; charset=utf-8')
+    expect(await answer.json()).toMatchObject({ status: 'signed-in', region: 'global' })
+  })
+
+  it('answers 400 from the host-local resource route for an unknown region', async () => {
+    const captured = await mountRoutes()
+    const local = findResource(captured, QODER_LOCAL_USAGE_PATH)
+    const answer = await local(new Request(`http://127.0.0.1:3080${QODER_LOCAL_USAGE_PATH}?region=xx`))
+    expect(answer.status).toBe(400)
+    expect(await answer.json()).toEqual({ error: 'unknown region' })
+  })
+
   it('carries showCampaigns on the answer, and an absent dep reads as SHOWN', async () => {
     // 卡片的「显示活动」开关读的是**宿主答案**上的这个字段（不是浏览器镜像）。
     // 两条都要钉住：
@@ -338,6 +370,22 @@ describe('usage route', () => {  it('answers 200 with a signed-in document for t
     const second = response()
     await usageOff(request('GET', undefined, `${QODER_USAGE_PATH}?region=cn`), second.res)
     expect(second.body()).toMatchObject({ showCampaigns: false })
+  })
+
+  it('carries confirmPaidCredits on the answer; absent reads false and true passes through', async () => {
+    // Explicit financial consent is opt-in: an older host with no dep must not
+    // silently bill general Credits.
+    const absent = await mountRoutes()
+    const usageAbsent = findHandler(absent, QODER_USAGE_PATH)
+    const first = response()
+    await usageAbsent(request('GET', undefined, `${QODER_USAGE_PATH}?region=cn`), first.res)
+    expect(first.body()).toMatchObject({ confirmPaidCredits: false })
+
+    const on = await mountRoutes(deps({ confirmPaidCredits: () => true }))
+    const usageOn = findHandler(on, QODER_USAGE_PATH)
+    const second = response()
+    await usageOn(request('GET', undefined, `${QODER_USAGE_PATH}?region=cn`), second.res)
+    expect(second.body()).toMatchObject({ confirmPaidCredits: true })
   })
 
   it('answers 400 for an unknown region', async () => {

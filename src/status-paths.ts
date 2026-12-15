@@ -30,6 +30,19 @@ import type { QoderPromotion } from './promo.ts'
 export const QODER_USAGE_PATH = '/plugins/dsh-connect-qoder/usage'
 
 /**
+ * The same usage document, addressed to in-process Host readers.
+ *
+ * DSH 0.3 admits every named route with `auth: 'required'` unless the
+ * registration says otherwise, so a Host plugin reading {@link QODER_USAGE_PATH}
+ * over loopback HTTP without a browser session is refused (401) before the
+ * handler runs. `webServer.readResource(request, peer)` is the sanctioned
+ * in-process channel and it answers `resource` routes only, so the document is
+ * published a second time at this path; the browser keeps using
+ * {@link QODER_USAGE_PATH} unchanged.
+ */
+export const QODER_LOCAL_USAGE_PATH = '/plugins/dsh-connect-qoder/local/usage'
+
+/**
  * Plugin-owned campaign feed endpoint for one region.
  *
  * Answers the card's activity area: the daily 100-Credits check-in row plus every
@@ -1297,6 +1310,12 @@ export type QoderWebUsage =
      * control reading it kept showing the old value.
      */
     showCampaigns?: boolean
+    /**
+     * Whether code 147 (`MODEL_PAID_CONFIRM_REQUIRED`) may retry once with
+     * `Cosy-Paid-Confirmed: true`, billing general Credits. Absent reads as
+     * OFF: spending money is explicit consent, not an opt-out default.
+     */
+    confirmPaidCredits?: boolean
     /** WHERE this region's readout sits; absent means `composer`. */
     creditPosition?: QoderCreditPosition
     /** See the signed-in variant: the global upstream-refresh interval, in minutes. */
@@ -1342,6 +1361,12 @@ export type QoderWebUsage =
     showCreditsInMainUi?: boolean
     /** See the signed-out variant: whether the campaign feed is shown. */
     showCampaigns?: boolean
+    /**
+     * See the signed-out variant: whether code 147 may retry with
+     * `Cosy-Paid-Confirmed: true` and bill general Credits. Absent reads false
+     * (explicit financial consent).
+     */
+    confirmPaidCredits?: boolean
     /** See the signed-out variant: WHERE this region's readout sits. */
     creditPosition?: QoderCreditPosition
     /**
@@ -1673,6 +1698,17 @@ export function regionCampaignsShownOf(value: unknown, region: QoderWebRegion): 
 }
 
 /**
+ * Whether one region confirmed paying with general Credits after code 147.
+ *
+ * Opt-in: absent reads as `false`. Unlike the display switches above, this
+ * changes billing, so a Host that never wrote (or predates) the field must
+ * never be read as consent.
+ */
+export function regionConfirmPaidCreditsOf(value: unknown, region: QoderWebRegion): boolean {
+  return regionSlotOf(value, region)['confirmPaidCredits'] === true
+}
+
+/**
  * 侧边栏面板这一行的**顶层**设置字段名（不在 `regions.<region>.` 下）。
  *
  * 参考：dsh-connect-workbuddy 的 `Config.sidebarPanel`（PR #188，MIT,
@@ -1741,6 +1777,18 @@ export function nextRegionCampaignsShown(
   return nextRegionSlots(regionsMapOf(value), region, {
     ...regionSlotOf(value, region),
     showCampaigns: shown,
+  })
+}
+
+/** Build the next `regions` settings value for the paid-credits confirmation toggle. */
+export function nextRegionConfirmPaidCredits(
+  value: unknown,
+  region: QoderWebRegion,
+  confirmed: boolean,
+): Record<string, unknown> {
+  return nextRegionSlots(regionsMapOf(value), region, {
+    ...regionSlotOf(value, region),
+    confirmPaidCredits: confirmed,
   })
 }
 

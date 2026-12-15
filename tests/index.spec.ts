@@ -2326,6 +2326,37 @@ describe('侧边栏面板的 Host 接线（真实路由，不只是 deps）', ()
       context = undefined
     }
   })
+describe('Config.confirmPaidCredits —— code 147 通用 Credits 付费确认（显式 opt-in）', () => {
+  it('schema 缺省 false，显式 true 能保留；旧配置/非布尔值读成 false', () => {
+    const defaults = Qoder.Config({ regions: { cn: {} } } as never) as unknown as { regions: unknown }
+    const regions = Qoder.unwrapVolatile(defaults.regions as never) as Record<string, Record<string, unknown>>
+    expect(regions.cn!['confirmPaidCredits']).toBe(false)
+
+    const explicit = Qoder.Config({ regions: { cn: { confirmPaidCredits: true } } } as never) as unknown as { regions: unknown }
+    const regionsExplicit = Qoder.unwrapVolatile(explicit.regions as never) as Record<string, Record<string, unknown>>
+    expect(regionsExplicit.cn!['confirmPaidCredits']).toBe(true)
+
+    expect(Qoder.regionConfirmPaidCredits({}, 'cn')).toBe(false)
+    expect(Qoder.regionConfirmPaidCredits({ regions: { cn: {} } }, 'cn')).toBe(false)
+    expect(Qoder.regionConfirmPaidCredits({ regions: { cn: { confirmPaidCredits: 'yes' } } }, 'cn')).toBe(false)
+    expect(Qoder.regionConfirmPaidCredits({ regions: { cn: { confirmPaidCredits: true } } }, 'cn')).toBe(true)
+    expect(Qoder.regionConfirmPaidCredits({ regions: { cn: { confirmPaidCredits: true } } }, 'global')).toBe(false)
+  })
+
+  it('Host 路由接线：默认 false，/__save 打开后 /usage 立刻变成 true', async () => {
+    const { usage, save } = await mountRoutes({ regions: { cn: { pat: '' } } })
+    try {
+      expect((await usage('cn'))['confirmPaidCredits']).toBe(false)
+      const answer = await save({ field: 'regions', value: { cn: { pat: '', confirmPaidCredits: true } } })
+      expect(answer.status).toBe(200)
+      expect((await usage('cn'))['confirmPaidCredits']).toBe(true)
+    } finally {
+      await context?.fiber.dispose()
+      context = undefined
+    }
+  })
+})
+
 describe('Config.pollMinutes —— 打上游的自动刷新间隔', () => {
   it('缺省解析出来是 5（composer 读数在这个设置存在之前就是 300s）', () => {
     const resolved = Qoder.Config({ regions: {} } as never) as unknown as { pollMinutes: unknown }

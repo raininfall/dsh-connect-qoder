@@ -322,6 +322,15 @@ const regionConfig = z.object({
    */
   showCampaigns: z.boolean().default(true),
   /**
+   * 专用资源包不足（上游 code 147 / MODEL_PAID_CONFIRM_REQUIRED）时，是否
+   * 允许带 `Cosy-Paid-Confirmed: true` 重试一次、改由通用 Credits 结算。
+   *
+   * **默认关闭**：这是会真实扣通用积分的财务选择，必须用户显式打开（判据
+   * `=== true`），不能像内容开关那样把缺席读成同意。开启后单次对话最多多一次
+   * 请求；专用资源包恢复后第一次请求就会成功，不会再走确认路径。
+   */
+  confirmPaidCredits: z.boolean().default(false).description('专用积分包余额不足（code 147）时，允许带付费确认重试并改用通用 Credits 结算；默认关闭，开启会影响计费。'),
+  /**
    * 积分读数放在哪个席位。
    *
    * 两个席位，因为第一个不总是可用：
@@ -575,6 +584,17 @@ function regionCreditsShown(config: { regions?: Record<string, unknown> | null }
 function regionCampaignsShown(config: { regions?: Record<string, unknown> | null }, region: QoderRegion): boolean {
   const state = regionStateOf(config, region)
   return state.showCampaigns !== false
+}
+
+/**
+ * 某区域是否允许 code 147 后确认使用通用 Credits（opt-in）。
+ *
+ * 与其他开关相反，这里缺席读成 `false`：它会真实扣费，只有显式写下的
+ * `true` 才算同意。
+ */
+export function regionConfirmPaidCredits(config: { regions?: Record<string, unknown> | null }, region: QoderRegion): boolean {
+  const state = regionStateOf(config, region)
+  return state.confirmPaidCredits === true
 }
 
 /**
@@ -1180,7 +1200,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
 
   // 每个区域：上游客户端 + 回环 shim + vault store + 池运行期。
   for (const region of QODER_REGIONS) {
-    const upstream = new QoderUpstreamClient(region, { logger: log })
+    const upstream = new QoderUpstreamClient(region, {
+      logger: log,
+      // 读取闭包里的最新 config：设置页/volatile 更新后无需重建客户端，
+      // 下一轮对话即可拿到新开关。
+      confirmPaidCredits: () => regionConfirmPaidCredits(config, region),
+    })
     const catalog = new QoderCatalog(QODER_FALLBACK_MODELS.map(fallbackModelInfo))
     const store = new QoderAccountStore(region)
     let poolRuntime: Record<string, QoderPoolProbe> = {}
@@ -2336,7 +2361,17 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         return
       }
       if (field !== 'regions') throw new Error(`unsupported settings field: ${String(field)}`)
-      await mutateField(field, value)
+      // `registerQoderWebRoutes` 的 mergeSlotWise 交回的是完整设置文档
+      // （`{ ...current, regions: merged }`，保留顶层其他字段）；而
+      // `mutateField` 期望的是 region 字典本身。此前直接把完整文档再合并一次，
+      // 会在 `regions` 里多写一层 `regions` 键，导致这次写入实际读不回来。
+      const incoming = value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, unknown>
+        : undefined
+      const regions = incoming !== undefined && incoming['regions'] !== null && typeof incoming['regions'] === 'object' && !Array.isArray(incoming['regions'])
+        ? incoming['regions']
+        : value
+      await mutateField(field, regions)
     },
   }
 
@@ -2474,6 +2509,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       regionEnabled: region => regionEnabled(config, region),
       regionCreditsShown: region => regionCreditsShown(config, region),
       regionCampaignsShown: region => regionCampaignsShown(config, region),
+      confirmPaidCredits: region => regionConfirmPaidCredits(config, region),
       creditPosition: region => creditPosition(config, region),
       // GLOBAL，所以不带区域参数。`=== true`（见 `sidebarPanelEnabledOf`），
       // 不是 `!== false`：这一行占的是所有 bundle 共用的侧边栏座位，缺席必须

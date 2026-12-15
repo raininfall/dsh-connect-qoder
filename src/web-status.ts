@@ -29,6 +29,7 @@ import {
   QODER_ACCOUNTS_PATH,
   QODER_ACCOUNTS_REFRESH_PATH,
   QODER_CAMPAIGNS_PATH,
+  QODER_LOCAL_USAGE_PATH,
   QODER_MODELS_REFRESH_PATH,
   QODER_POOL_PATH,
   QODER_PROBE_PATH,
@@ -253,6 +254,12 @@ export interface QoderWebRouteDeps {
    * so a Host that predates it must render exactly as before.
    */
   regionCampaignsShown?(region: QoderRegion): boolean
+  /**
+   * Whether code 147 may retry once with `Cosy-Paid-Confirmed: true` and bill
+   * general Credits. Optional and absent reads as FALSE — explicit financial
+   * consent is never granted by omission.
+   */
+  confirmPaidCredits?(region: QoderRegion): boolean
   /**
    * WHERE this region's credit readout sits.
    *
@@ -534,18 +541,41 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
     }
   }
 
+  const mountResource = (path: string, resource: (request: Request) => Promise<Response>) => {
+    try {
+      const dispose = ctx.webServer.register({ kind: 'exact', path, resource })
+      if (typeof dispose === 'function') disposers.push(dispose)
+    } catch {
+      // Same re-inject tolerance as `mount`.
+    }
+  }
+
   // -------------------------------------------------------------------------
   // GET /usage — per-region snapshot (the card's main document).
   // -------------------------------------------------------------------------
-  mount(QODER_USAGE_PATH, async (req, res) => {
-    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
-    const region = regionOfStatusUrl(req.url ?? '')
-    if (region === undefined) return json(res, 400, { error: 'unknown region' })
+  const usageOf = async (url: string): Promise<{ status: number, body: unknown }> => {
+    const region = regionOfStatusUrl(url)
+    if (region === undefined) return { status: 400, body: { error: 'unknown region' } }
     // `&detail=fast` 只要首屏文档（只用本地已有状态）；缺席或任何别的值都是
     // 完整文档 —— 拼错一个参数只会慢，不会得到一份更空的文档。
-    const detail: QoderStatusDetail = fastDetailOf(req.url ?? '') ? 'fast' : 'full'
-    const usage = await buildWebUsage(deps, region, { detail })
-    return json(res, 200, usage)
+    const detail: QoderStatusDetail = fastDetailOf(url) ? 'fast' : 'full'
+    return { status: 200, body: await buildWebUsage(deps, region, { detail }) }
+  }
+
+  mount(QODER_USAGE_PATH, async (req, res) => {
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const { status, body } = await usageOf(req.url ?? '')
+    return json(res, status, body)
+  })
+
+  // GET /local/usage — the same document for in-process Host readers (see
+  // QODER_LOCAL_USAGE_PATH). Resource routes answer GET/HEAD only, so the
+  // handler's explicit 405 has no counterpart here.
+  mountResource(QODER_LOCAL_USAGE_PATH, async request => {
+    const { status, body } = await usageOf(request.url)
+    return new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json; charset=utf-8' },
+    })
   })
 
   // -------------------------------------------------------------------------
@@ -1016,6 +1046,7 @@ export async function buildWebUsage(
       showCreditsInMainUi: deps.regionCreditsShown(region),
       // 缺席读成「显示」：这块内容早在这个开关之前就有。
       showCampaigns: deps.regionCampaignsShown?.(region) ?? true,
+      confirmPaidCredits: deps.confirmPaidCredits?.(region) === true,
       creditPosition: deps.creditPosition?.(region) ?? 'composer',
       ...lastQuotaExhaustion === undefined ? {} : { lastQuotaExhaustion },
       // GLOBAL（不带区域参数）：侧边栏只有一行、一个整页。`=== true` 见
@@ -1098,6 +1129,7 @@ export async function buildWebUsage(
     enabled: deps.regionEnabled(region),
     showCreditsInMainUi: deps.regionCreditsShown(region),
     showCampaigns: deps.regionCampaignsShown?.(region) ?? true,
+    confirmPaidCredits: deps.confirmPaidCredits?.(region) === true,
     creditPosition: deps.creditPosition?.(region) ?? 'composer',
     ...lastQuotaExhaustion === undefined ? {} : { lastQuotaExhaustion },
     ...deps.sidebarPanelEnabled?.() === true ? { sidebarPanelEnabled: true } : {},

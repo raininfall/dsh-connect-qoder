@@ -2,6 +2,28 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.5 (2026-12-14)
+
+> **修：DSH 0.3.0-rc.1 起 `/usage` 对宿主侧读者一律 401。** 具名路由的 `auth` 默认
+> `required`，宿主侧插件（`dsh-cost-meter`）用 `node:http` 裸请求读这条路由时在 admission
+> 阶段就被拒，积分卡片于是拿不到数据；浏览器卡片带着会话 cookie，看起来一切正常。
+
+### 新增
+
+- **`GET /plugins/dsh-connect-qoder/local/usage`：与 `/usage` 同文档，注册为 resource 路由**
+  （`QODER_LOCAL_USAGE_PATH`、`src/web-status.ts` 的 `mountResource`）。`webServer.readResource`
+  只分发 resource 路由、对 handler 路由回 404，所以同一路径不能兼任两种形态；进程内读取带上
+  显式 Peer 时不查 cookie。宿主侧读者可以先读它，读不到再回落 loopback HTTP。
+- **code 147 的通用 Credits 付费确认开关**（`regions.<region>.confirmPaidCredits`，默认关，设置页卡片可开关）：专用积分包余额不足（`147 / MODEL_PAID_CONFIRM_REQUIRED`）时，按官方客户端流程先不带确认头发请求，收到 147 且尚未产生任何输出后，带 `Cosy-Paid-Confirmed: true` 重试一次，由通用 Credits 结算。默认关闭是因为这是会真实扣费的财务选择；只重试一次，未开启时保持原来的配额错误行为。
+
+### 修复
+
+- **`/__save` 保存 `regions` 时把完整设置文档再合并了一层，导致写入嵌套成 `regions.regions`、读不回来**。`registerQoderWebRoutes` 的 `mergeSlotWise` 交回的是 `{ ...current, regions: merged }`，而 `src/index.ts` 的 `settingsDeps.set` 又把它当 region 字典交给 `mutateField`；现在先取出 `value.regions` 再合并，卡片保存的活动 / 积分 / 付费确认等区域开关才能落地。
+
+### 变更
+
+- `engines.dsh` 在本机放宽为同时接受 `>=0.3.0-rc.1 <0.4.0-0`（1.27.4 起，随本地重打的包发布）。
+
 ## 1.27.3 (2026-11-24)
 
 > **修：免费模型排队（`10605 / RESOURCE_LIMIT`）被当成「上游整体不可用」，用户只看到

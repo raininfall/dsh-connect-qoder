@@ -507,6 +507,14 @@ export interface QoderUpstreamOptions {
   /** 本机指纹盐（可选，混入派生种子）。 */
   installSalt?: string
   fetch?: typeof fetch
+  /**
+   * 专用资源包不足（code 147 / MODEL_PAID_CONFIRM_REQUIRED）时，是否允许
+   * 带 `Cosy-Paid-Confirmed: true` 重试一次、改由通用 Credits 结算。
+   *
+   * 缺省为 false（不确认付费）：这是会真实扣通用积分的财务决定，必须由用户
+   * 在设置里显式打开；未设置时保持原有失败行为。
+   */
+  confirmPaidCredits?: () => boolean
 }
 
 /** cosy 会话 + 指纹的持有者（每次 jobToken 交换后重建）。 */
@@ -568,6 +576,7 @@ export class QoderUpstreamClient {
   private readonly logger: (message: string) => void
   private readonly installSalt: string | undefined
   private readonly fetchImpl: typeof fetch
+  private readonly confirmPaidCredits: () => boolean
   /**
    * 按凭证键控的会话缓存。
    *
@@ -586,6 +595,7 @@ export class QoderUpstreamClient {
     this.logger = options.logger ?? (() => {})
     this.installSalt = options.installSalt
     this.fetchImpl = options.fetch ?? globalThis.fetch
+    this.confirmPaidCredits = options.confirmPaidCredits ?? (() => false)
   }
 
   private log(message: string): void {
@@ -875,7 +885,7 @@ export class QoderUpstreamClient {
     const sig = signRequest(payloadB64, holder.session.cosyKey, date, encoded, pathSig)
     const bearer = composeBearer(payloadB64, sig)
 
-    const headers: Record<string, string> = {
+    const baseHeaders: Record<string, string> = {
       ...DEFAULT_HEADERS,
       'cosy-machinetype': holder.session.machineType,
       'cosy-date': date,
@@ -896,56 +906,86 @@ export class QoderUpstreamClient {
       'x-request-set-id': requestSetId,
     }
 
-    const resp = await this.fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: encoded,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    })
-    if (resp.status !== 200) {
-      const errText = await resp.text()
-      // 用 classifyFailure 而不是 classifyHttpStatus：chat 面的「当日用量用尽」
-      // 就是从这里进来的（实测 HTTP 403 + body `{"code":"110",…}`），只看状态会
-      // 把它判成凭据被拒，进而把好的账号永久踢出池。
-      throw new QoderUpstreamError(
-        classifyFailure(resp.status, errText),
-        `聊天请求失败: HTTP ${resp.status} ${truncate(errText, 300)}`,
-        resp.status,
-        deepestBusinessCode(errText),
-        // 上游申报的重试间隔（issue #24）：`10605 / RESOURCE_LIMIT` 就走这条
-        // 路径进来，以前读到即丢，用户只看到「上游报了个 4xx」。
-        retryAfterMsOf(errText) ?? retryAfterMsOfHeader(resp.headers.get('retry-after')),
-        // issue #26：排队证据（`isQueued`）与重试间隔在同一个信封里，一并带出。
-        queueOf(errText),
-        // 这三个 id 是「回去问队列状态」的钥匙（issue #34）。
-        { requestId, requestSetId, sessionId },
-      )
-    }
-    if (!resp.body) {
-      throw new QoderUpstreamError('transient', '聊天响应没有 body')
-    }
-
-    const reader = resp.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    try {
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (trimmed === '' || !trimmed.startsWith('data:')) continue
-          const payload = trimmed.slice('data:'.length).trim()
-          if (payload === '[DONE]') continue
-          const delta = parseStreamDelta(payload)
-          if (delta !== undefined) options.onDelta(delta)
-        }
+    // 147 的官方客户端流程：先不带确认头发、撞到专用资源包不足后再带
+    // `Cosy-Paid-Confirmed: true` 重发同一请求，由通用 Credits 结算。这里只
+    // 在用户显式开启时重试一次；关闭时保留原来的配额错误。
+    for (let attempt = 0; ; attempt += 1) {
+      const paidConfirmed = attempt > 0
+      const headers: Record<string, string> = paidConfirmed
+        ? { ...baseHeaders, 'Cosy-Paid-Confirmed': 'true' }
+        : baseHeaders
+      const resp = await this.fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: encoded,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+      if (resp.status !== 200) {
+        const errText = await resp.text()
+        const code = deepestBusinessCode(errText)
+        if (!paidConfirmed && code === '147' && this.confirmPaidCredits()) continue
+        // 用 classifyFailure 而不是 classifyHttpStatus：chat 面的「当日用量用尽」
+        // 就是从这里进来的（实测 HTTP 403 + body `{"code":"110",…}`），只看状态会
+        // 把它判成凭据被拒，进而把好的账号永久踢出池。
+        throw new QoderUpstreamError(
+          classifyFailure(resp.status, errText),
+          `聊天请求失败: HTTP ${resp.status} ${truncate(errText, 300)}`,
+          resp.status,
+          code,
+          // 上游申报的重试间隔（issue #24）：`10605 / RESOURCE_LIMIT` 就走这条
+          // 路径进来，以前读到即丢，用户只看到「上游报了个 4xx」。
+          retryAfterMsOf(errText) ?? retryAfterMsOfHeader(resp.headers.get('retry-after')),
+          // issue #26：排队证据（`isQueued`）与重试间隔在同一个信封里，一并带出。
+          queueOf(errText),
+          // 这三个 id 是「回去问队列状态」的钥匙（issue #34）。
+          { requestId, requestSetId, sessionId },
+        )
       }
-    } finally {
-      reader.releaseLock()
+      if (!resp.body) {
+        throw new QoderUpstreamError('transient', '聊天响应没有 body')
+      }
+
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let emitted = false
+      let retryAfterPaidConfirm = false
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() ?? ''
+          for (const line of lines) {
+            const trimmed = line.trim()
+            if (trimmed === '' || !trimmed.startsWith('data:')) continue
+            const payload = trimmed.slice('data:'.length).trim()
+            if (payload === '[DONE]') continue
+            try {
+              const delta = parseStreamDelta(payload)
+              if (delta !== undefined) {
+                emitted = true
+                options.onDelta(delta)
+              }
+            } catch (error) {
+              if (
+                !paidConfirmed && !emitted && this.confirmPaidCredits()
+                && error instanceof QoderUpstreamError && error.code === '147'
+              ) {
+                retryAfterPaidConfirm = true
+                break
+              }
+              throw error
+            }
+          }
+          if (retryAfterPaidConfirm) break
+        }
+      } finally {
+        if (retryAfterPaidConfirm) await reader.cancel()
+        reader.releaseLock()
+      }
+      if (!retryAfterPaidConfirm) return
     }
   }
 
