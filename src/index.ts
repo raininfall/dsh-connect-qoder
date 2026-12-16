@@ -322,14 +322,14 @@ const regionConfig = z.object({
    */
   showCampaigns: z.boolean().default(true),
   /**
-   * 专用资源包不足（上游 code 147 / MODEL_PAID_CONFIRM_REQUIRED）时，是否
-   * 允许带 `Cosy-Paid-Confirmed: true` 重试一次、改由通用 Credits 结算。
+   * 是否在付费模型请求上带 `Cosy-Paid-Confirmed: true`，允许专用资源包不足
+   * （上游 code 147 / MODEL_PAID_CONFIRM_REQUIRED）时改由通用 Credits 结算。
    *
    * **默认关闭**：这是会真实扣通用积分的财务选择，必须用户显式打开（判据
-   * `=== true`），不能像内容开关那样把缺席读成同意。开启后单次对话最多多一次
-   * 请求；专用资源包恢复后第一次请求就会成功，不会再走确认路径。
+   * `=== true`），不能像内容开关那样把缺席读成同意。开启后首个请求即带确认头，
+   * 不额外重发。
    */
-  confirmPaidCredits: z.boolean().default(false).description('专用积分包余额不足（code 147）时，允许带付费确认重试并改用通用 Credits 结算；默认关闭，开启会影响计费。'),
+  confirmPaidCredits: z.boolean().default(false).description('在付费模型请求上带 Cosy-Paid-Confirmed: true，专用积分包不足（code 147）时改用通用 Credits 结算；默认关闭，开启会影响计费。'),
   /**
    * 积分读数放在哪个席位。
    *
@@ -587,7 +587,7 @@ function regionCampaignsShown(config: { regions?: Record<string, unknown> | null
 }
 
 /**
- * 某区域是否允许 code 147 后确认使用通用 Credits（opt-in）。
+ * 某区域是否允许付费模型请求带付费确认头、改用通用 Credits（opt-in）。
  *
  * 与其他开关相反，这里缺席读成 `false`：它会真实扣费，只有显式写下的
  * `true` 才算同意。

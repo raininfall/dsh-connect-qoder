@@ -426,7 +426,7 @@ export const en = {
   'row.showCampaignsHint': 'Show this region\'s campaign feed (the daily check-in offer and any limited-time banners the upstream is sending) above the tabs. Read-only — claiming stays in the account pool. Turn it off and the page goes straight to accounts; nothing else changes.',
   // ---- Paid-credits confirmation (code 147) ----
   'row.confirmPaidCredits': 'Use general Credits when a dedicated package runs out',
-  'row.confirmPaidCreditsHint': 'When Qoder reports the dedicated resource package is low (code 147), retry once with the official client\'s paid-confirmation header so the request is billed to general Credits. Off by default because this can spend credits; applies only to this region.',
+  'row.confirmPaidCreditsHint': 'Send the official client\'s paid-confirmation header with paid-model requests so a low dedicated package (code 147) can be billed to general Credits. Off by default because this can spend credits; applies only to this region.',
   'row.showCreditsCnDesc': 'A clickable readout in the composer toolbar (shown only while this session uses a CN model): "QD CN · balance". Where it sits is the next line.',
   'row.showCreditsGlobalDesc': 'A clickable readout in the composer toolbar (shown only while this session uses a global model): "QD AI · plan". Where it sits is the next line.',
   'row.creditPositionLabel': 'Position',
@@ -880,7 +880,7 @@ export const zh: Record<QoderSettingsKey, string> = {
   'row.showCampaignsHint': '在这个区域显示上游下发的活动（每日签到额度与限时活动公告），位置在 tab 栏之上。只读——签到仍在账号池里操作。关掉之后这一页直接从 tab 栏开始，其余功能不受影响。',
   // ---- 付费确认（code 147）----
   'row.confirmPaidCredits': '专用积分包不足时使用通用 Credits',
-  'row.confirmPaidCreditsHint': '上游报专用资源包余额不足（code 147）时，带官方客户端的付费确认头重试一次，改由通用 Credits 结算。默认关闭，因为开启后可能消耗通用积分；只影响当前区域。',
+  'row.confirmPaidCreditsHint': '在付费模型请求上带官方客户端的付费确认头，专用资源包余额不足（code 147）时改由通用 Credits 结算。默认关闭，因为开启后可能消耗通用积分；只影响当前区域。',
   'row.showCreditsCnDesc': '在输入框工具栏显示可点击读数（选中国内版模型时出现）：「QD CN · 余额」。读数位置在下一行。',
   'row.showCreditsGlobalDesc': '在输入框工具栏显示可点击读数（选中全球版模型时出现）：「QD AI · 套餐」。读数位置在下一行。',
   'row.creditPositionLabel': '显示位置',

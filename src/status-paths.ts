@@ -1311,9 +1311,9 @@ export type QoderWebUsage =
      */
     showCampaigns?: boolean
     /**
-     * Whether code 147 (`MODEL_PAID_CONFIRM_REQUIRED`) may retry once with
-     * `Cosy-Paid-Confirmed: true`, billing general Credits. Absent reads as
-     * OFF: spending money is explicit consent, not an opt-out default.
+     * Whether paid-model requests carry `Cosy-Paid-Confirmed: true`, letting
+     * code 147 (`MODEL_PAID_CONFIRM_REQUIRED`) spend general Credits. Absent
+     * reads as OFF: spending money is explicit consent, not an opt-out default.
      */
     confirmPaidCredits?: boolean
     /** WHERE this region's readout sits; absent means `composer`. */
@@ -1362,8 +1362,8 @@ export type QoderWebUsage =
     /** See the signed-out variant: whether the campaign feed is shown. */
     showCampaigns?: boolean
     /**
-     * See the signed-out variant: whether code 147 may retry with
-     * `Cosy-Paid-Confirmed: true` and bill general Credits. Absent reads false
+     * See the signed-out variant: whether paid-model requests carry
+     * `Cosy-Paid-Confirmed: true` to spend general Credits. Absent reads false
      * (explicit financial consent).
      */
     confirmPaidCredits?: boolean

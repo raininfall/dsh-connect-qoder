@@ -255,9 +255,9 @@ export interface QoderWebRouteDeps {
    */
   regionCampaignsShown?(region: QoderRegion): boolean
   /**
-   * Whether code 147 may retry once with `Cosy-Paid-Confirmed: true` and bill
-   * general Credits. Optional and absent reads as FALSE — explicit financial
-   * consent is never granted by omission.
+   * Whether paid-model requests carry `Cosy-Paid-Confirmed: true`, letting
+   * code 147 spend general Credits. Optional and absent reads as FALSE —
+   * explicit financial consent is never granted by omission.
    */
   confirmPaidCredits?(region: QoderRegion): boolean
   /**

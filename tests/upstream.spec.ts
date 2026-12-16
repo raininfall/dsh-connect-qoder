@@ -1421,7 +1421,7 @@ describe('cosy 面协议版本（issue #21）', () => {
   })
 })
 
-describe('code 147 付费确认后重试一次（通用 Credits）', () => {
+describe('code 147 付费确认头（通用 Credits）', () => {
   const paidBody = JSON.stringify({
     code: '147',
     message: 'Dedicated resource package balance is low',
@@ -1436,9 +1436,8 @@ describe('code 147 付费确认后重试一次（通用 Credits）', () => {
     statusCodeValue: 200,
   })}\n\n`
 
-  function paidCapture(confirm: boolean | (() => boolean)) {
+  function paidCapture(confirm: boolean, response: () => Response) {
     const calls: Array<{ url: string, headers: Record<string, string> }> = []
-    let chatCount = 0
     const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
       const target = String(url)
       calls.push({ url: target, headers: Object.fromEntries(new Headers(init?.headers ?? {}).entries()) })
@@ -1449,93 +1448,61 @@ describe('code 147 付费确认后重试一次（通用 Credits）', () => {
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (target.includes('agent_chat_generation')) {
-        chatCount += 1
-        if (chatCount === 1) {
-          return new Response(paidFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } })
-        }
-        return new Response(okFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        return response()
       }
       return new Response('', { status: 200 })
     }) as unknown as typeof fetch
-    const option = typeof confirm === 'boolean' ? { confirmPaidCredits: () => confirm } : { confirmPaidCredits: confirm }
     return {
       calls,
-      client: new QoderUpstreamClient('cn', { fetch: fetchImpl, ...option }),
+      client: new QoderUpstreamClient('cn', { fetch: fetchImpl, confirmPaidCredits: () => confirm }),
       chatCalls: () => calls.filter(c => c.url.includes('agent_chat_generation')),
     }
   }
 
-  it('开启付费确认时，147 后带 Cosy-Paid-Confirmed: true 重试一次并拿到回复', async () => {
-    const { client, chatCalls } = paidCapture(true)
+  it('开启付费确认时，首个请求就带 Cosy-Paid-Confirmed: true，不重发同一 request_id', async () => {
+    const { client, chatCalls } = paidCapture(true, () =>
+      new Response(okFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
     const deltas: string[] = []
     await client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
       onDelta: d => { if (d.content !== undefined) deltas.push(d.content) },
     })
     const chats = chatCalls()
-    expect(chats).toHaveLength(2)
-    expect(chats[0]!.headers['cosy-paid-confirmed']).toBeUndefined()
-    expect(chats[1]!.headers['cosy-paid-confirmed']).toBe('true')
+    expect(chats).toHaveLength(1)
+    expect(chats[0]!.headers['cosy-paid-confirmed']).toBe('true')
     expect(deltas.join('')).toBe('ok')
   })
 
-  it('默认不确认付费：147 直接抛出配额错误，只发一次请求', async () => {
-    const { client, chatCalls } = paidCapture(false)
+  it('默认不确认付费：不带确认头，147 直接抛出配额错误', async () => {
+    const { client, chatCalls } = paidCapture(false, () =>
+      new Response(paidFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
     await expect(client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
       onDelta: () => {},
     })).rejects.toMatchObject({ kind: 'quota-exhausted', code: '147' })
-    expect(chatCalls()).toHaveLength(1)
+    const chats = chatCalls()
+    expect(chats).toHaveLength(1)
+    expect(chats[0]!.headers['cosy-paid-confirmed']).toBeUndefined()
   })
 
-  it('确认后上游仍报 147 时只重试一次并抛出原错误', async () => {
-    const calls: Array<Record<string, string>> = []
-    let chatCount = 0
-    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-      const target = String(url)
-      if (target.includes('jobToken')) {
-        return new Response(JSON.stringify({
-          id: 'u', name: 'n', expireTime: Date.now() + 1_000_000,
-          securityOauthToken: 'jt-TEST', refreshToken: 'r', userType: 'personal_standard',
-        }), { status: 200, headers: { 'content-type': 'application/json' } })
-      }
-      if (target.includes('agent_chat_generation')) {
-        chatCount += 1
-        calls.push(Object.fromEntries(new Headers(init?.headers ?? {}).entries()))
-        return new Response(paidFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } })
-      }
-      return new Response('', { status: 200 })
-    }) as unknown as typeof fetch
-    const client = new QoderUpstreamClient('cn', { fetch: fetchImpl, confirmPaidCredits: () => true })
+  it('开启后上游仍报 147（SSE 信封）：不重试，直接抛出配额错误', async () => {
+    const { client, chatCalls } = paidCapture(true, () =>
+      new Response(paidFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
     await expect(client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
       onDelta: () => {},
     })).rejects.toMatchObject({ kind: 'quota-exhausted', code: '147' })
-    expect(calls).toHaveLength(2)
-    expect(calls[1]!['cosy-paid-confirmed']).toBe('true')
+    const chats = chatCalls()
+    expect(chats).toHaveLength(1)
+    expect(chats[0]!.headers['cosy-paid-confirmed']).toBe('true')
   })
 
-  it('HTTP 403 + code 147 响应体同样触发带确认头重试', async () => {
-    let chatCount = 0
-    const headersSeen: Array<Record<string, string>> = []
-    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-      const target = String(url)
-      if (target.includes('jobToken')) {
-        return new Response(JSON.stringify({
-          id: 'u', name: 'n', expireTime: Date.now() + 1_000_000,
-          securityOauthToken: 'jt-TEST', refreshToken: 'r', userType: 'personal_standard',
-        }), { status: 200, headers: { 'content-type': 'application/json' } })
-      }
-      if (target.includes('agent_chat_generation')) {
-        chatCount += 1
-        headersSeen.push(Object.fromEntries(new Headers(init?.headers ?? {}).entries()))
-        if (chatCount === 1) return new Response(paidBody, { status: 403, headers: { 'content-type': 'application/json' } })
-        return new Response(okFrame, { status: 200, headers: { 'content-type': 'text/event-stream' } })
-      }
-      return new Response('', { status: 200 })
-    }) as unknown as typeof fetch
-    const client = new QoderUpstreamClient('cn', { fetch: fetchImpl, confirmPaidCredits: () => true })
-    await client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], { onDelta: () => {} })
-    expect(headersSeen).toHaveLength(2)
-    expect(headersSeen[0]!['cosy-paid-confirmed']).toBeUndefined()
-    expect(headersSeen[1]!['cosy-paid-confirmed']).toBe('true')
+  it('开启后上游 HTTP 403 + code 147：同样不重发第二次请求', async () => {
+    const { client, chatCalls } = paidCapture(true, () =>
+      new Response(paidBody, { status: 403, headers: { 'content-type': 'application/json' } }))
+    await expect(client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+      onDelta: () => {},
+    })).rejects.toMatchObject({ kind: 'quota-exhausted', code: '147' })
+    const chats = chatCalls()
+    expect(chats).toHaveLength(1)
+    expect(chats[0]!.headers['cosy-paid-confirmed']).toBe('true')
   })
 })
 

@@ -2,6 +2,12 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.6 (2026-12-16)
+
+### 修复
+
+- **开启「专用积分包不足时使用通用 Credits」后仍报「API 密钥无效」，根因是撞 147 后重发同一请求被上游以 `code 103 / Duplicate request` 拒绝。** 原实现先不带 `Cosy-Paid-Confirmed` 发请求，收到 147 再复用同一 `request_id` / `request_set_id` 重发；现在与官方客户端一致，在付费模型请求上从首个请求就带该头，不再重发。
+
 ## 1.27.5 (2026-12-14)
 
 > **修：DSH 0.3.0-rc.1 起 `/usage` 对宿主侧读者一律 401。** 具名路由的 `auth` 默认
